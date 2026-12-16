@@ -2,7 +2,7 @@
 
 An embeddable relational database in pure Java 21 with no runtime dependencies: page-based storage engine, B+trees, write-ahead log, transactions, SQL parser, cost-based planner and a CLI.
 
-> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool) and 2 (B+tree) are done; see [PLAN.md](PLAN.md) for the roadmap.
+> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree) and 3 (SQL front end) are done; see [PLAN.md](PLAN.md) for the roadmap.
 
 ## Run locally
 Requires JDK 21 or newer.
@@ -20,6 +20,7 @@ git clone <repo-url> tinybase && cd tinybase
 | Integration tests only | `./mvnw verify -pl tinybase-it -am` |
 | Format sources | `./mvnw spotless:apply` |
 | Check formatting only | `./mvnw spotless:check` |
+| Rewrite parser golden files (then review the diff) | `./mvnw test -pl tinybase-sql -am -Dgolden.update=true` |
 | Coverage report | `./mvnw verify`, then open `<module>/target/site/jacoco/index.html` |
 
 `verify` runs compilation with `-Xlint:all -Werror`, tests (JUnit 5, AssertJ, jqwik), Spotless (google-java-format), JaCoCo and SpotBugs.
@@ -68,6 +69,20 @@ overflow page:  | header | next page | up to 4,076 bytes of one large value |
 - `BTree.verify()` checks page types, slot layout, key order and separator bounds, equal leaf depth, overflow chains and the leaf chain, and returns the tree's shape.
 
 The acceptance tests (`BTreePropertyTest`) apply random sequences of put, delete, get and range operations to the tree and to a `java.util.TreeMap` through a 12-frame pool, compare every answer and call `verify()` after every operation. A 25,000-operation run mixes splits, merges and overflow values, and another test reopens the file 30 times between batches.
+
+### SQL front end
+`tinybase-sql` turns text into a checked, typed tree in three steps, each in its own package:
+
+```
+SQL text --Lexer--> tokens --Parser--> AST (ast) --Binder + Catalog--> BoundStatement (bind)
+```
+
+- **Parser** (`Parser.parse`, `Parser.parseScript`): recursive descent with precedence levels `OR < AND < NOT < comparisons/IS/LIKE/IN/BETWEEN < + - < * / % < unary`. It covers `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT` (DISTINCT, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, inner and left joins), `BEGIN/COMMIT/ROLLBACK`, `EXPLAIN` and `ANALYZE`, with `?` parameters.
+- **Errors** name the position and what was expected, for example `3:12: expected expression but found ';'` or `1:25: unterminated string, missing closing '`. Whatever the input, the parser throws only `SqlSyntaxException`.
+- **Binder** (`new Binder(catalog).bind(statement)`): resolves tables, aliases and columns to ordinals, infers types, checks GROUP BY rules and assignments, and fails with `SqlBindException` such as `1:8: column 'id' is ambiguous: it is in both 'u' and 'o'; write it as table.column`.
+- **`SqlFormatter`** prints any statement as canonical, fully parenthesized SQL; it backs the golden tests and default output column names.
+
+The acceptance tests are golden files (`tinybase-sql/src/test/resources/golden/parser`), a table of exact parser and binder error messages, a round-trip check (parse, print, parse, print gives the same text) and a fuzz test with random text, random token sequences, mutated valid statements and every prefix of a script.
 
 ## Design decisions
 Logged in [docs/DECISIONS.md](docs/DECISIONS.md).
