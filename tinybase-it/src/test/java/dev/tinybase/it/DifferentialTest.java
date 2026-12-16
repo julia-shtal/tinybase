@@ -71,7 +71,7 @@ class DifferentialTest {
       tables.add(sql.table("t" + t));
     }
     // A small pool and sort budget so that eviction and external sorting happen.
-    Engine.Options options = new Engine.Options(32, 4096);
+    Engine.Options options = new Engine.Options(32, 4096, false, 1 << 20);
     try (Connection lite = DriverManager.getConnection("jdbc:sqlite::memory:")) {
       try (Statement s = lite.createStatement()) {
         s.execute("PRAGMA case_sensitive_like = ON");

@@ -6,39 +6,66 @@ import dev.tinybase.sql.bind.BoundStatement;
 import dev.tinybase.sql.parser.Parser;
 import dev.tinybase.storage.BufferPool;
 import dev.tinybase.storage.Pager;
+import dev.tinybase.storage.StorageException;
+import dev.tinybase.storage.Wal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * Runs SQL against a database file: parse, bind against the persistent catalog, then execute. One
- * statement runs at a time. Changes are written to the file when the engine is closed or {@link
- * #flush()} is called; there is no transaction support or crash safety until the WAL exists.
+ * Runs SQL against a database file: parse, bind against the persistent catalog, then execute.
+ *
+ * <p>Every statement outside a transaction is its own transaction (autocommit): it is durable when
+ * {@code execute} returns, and if it fails nothing of it remains. {@code BEGIN} opens a transaction
+ * that spans statements until {@code COMMIT} or {@code ROLLBACK}; a statement that fails inside it
+ * is undone on its own and the transaction continues, except when the storage layer fails (for
+ * example because the transaction changed more pages than the buffer pool holds), which rolls the
+ * whole transaction back.
+ *
+ * <p>Concurrency: many threads may share an engine. Queries run in parallel under a read lock;
+ * writes take the write lock, and a transaction holds it from {@code BEGIN} to {@code COMMIT}, so
+ * there is one writer at a time and readers never see uncommitted data. Transaction statements
+ * belong to the thread that issued {@code BEGIN}.
  */
 public final class Engine implements AutoCloseable {
 
   /**
    * Tuning knobs.
    *
-   * @param bufferFrames number of 4 KiB frames in the buffer pool
+   * @param bufferFrames number of 4 KiB frames in the buffer pool; a transaction can change at most
+   *     this many pages
    * @param sortMemoryBytes memory ORDER BY may use before it sorts in runs on disk
+   * @param syncOnCommit whether a commit waits until the log is on stable storage
+   * @param checkpointBytes size of the log that triggers a checkpoint
    */
-  public record Options(int bufferFrames, long sortMemoryBytes) {
+  public record Options(
+      int bufferFrames, long sortMemoryBytes, boolean syncOnCommit, long checkpointBytes) {
+
+    public Options(int bufferFrames, long sortMemoryBytes) {
+      this(bufferFrames, sortMemoryBytes, true, 4L << 20);
+    }
+
     public static Options defaults() {
       return new Options(1024, 16L << 20);
     }
   }
 
   private final Pager pager;
+  private final Wal wal;
   private final BufferPool pool;
   private final PersistentCatalog catalog;
   private final Options options;
   private final Path tempDir;
+  private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+  private boolean explicitTransaction;
   private boolean closed;
 
-  private Engine(Pager pager, BufferPool pool, PersistentCatalog catalog, Options options) {
+  private Engine(
+      Pager pager, Wal wal, BufferPool pool, PersistentCatalog catalog, Options options) {
     this.pager = pager;
+    this.wal = wal;
     this.pool = pool;
     this.catalog = catalog;
     this.options = options;
@@ -49,12 +76,35 @@ public final class Engine implements AutoCloseable {
     return open(file, Options.defaults());
   }
 
+  /**
+   * Opens the database, first replaying the committed transactions of its write-ahead log (the file
+   * next to it with the suffix {@code -wal}) if the last run did not shut down cleanly.
+   */
   public static Engine open(Path file, Options options) {
-    Pager pager = Pager.open(file);
+    Path walFile = file.resolveSibling(file.getFileName() + "-wal");
+    Pager pager = Pager.open(file, walFile);
+    Wal wal = null;
+    BufferPool pool = null;
     try {
-      BufferPool pool = new BufferPool(pager, options.bufferFrames());
-      return new Engine(pager, pool, new PersistentCatalog(pool, pager), options);
+      wal = Wal.open(walFile, options.syncOnCommit());
+      pool = new BufferPool(pager, options.bufferFrames());
+      pool.attachWal(wal, options.checkpointBytes());
+      boolean fresh = pager.catalogRoot() == 0;
+      if (fresh) {
+        pool.begin();
+      }
+      PersistentCatalog catalog = new PersistentCatalog(pool, pager);
+      if (fresh) {
+        pool.commit();
+      }
+      return new Engine(pager, wal, pool, catalog, options);
     } catch (RuntimeException e) {
+      if (pool != null && pool.inTransaction()) {
+        pool.rollback();
+      }
+      if (wal != null) {
+        wal.close();
+      }
       pager.close();
       throw e;
     }
@@ -64,12 +114,12 @@ public final class Engine implements AutoCloseable {
    * Runs one statement. {@code ?} parameters are filled from {@code params} in order; values may be
    * {@code Long}, {@code Integer}, {@code Double}, {@code String}, {@code Boolean} or null.
    */
-  public synchronized Result execute(String sql, Object... params) {
+  public Result execute(String sql, Object... params) {
     return execute(Parser.parse(sql), params);
   }
 
   /** Runs every statement of a script and returns their results in order. */
-  public synchronized List<Result> executeScript(String sql) {
+  public List<Result> executeScript(String sql) {
     List<Result> results = new ArrayList<>();
     for (Statement statement : Parser.parseScript(sql)) {
       results.add(execute(statement, new Object[0]));
@@ -77,32 +127,166 @@ public final class Engine implements AutoCloseable {
     return results;
   }
 
-  /** Writes all changed pages and syncs the file. */
-  public synchronized void flush() {
-    pool.flushAll();
-    pager.sync();
+  /** Writes all changed pages to the data file and empties the log. */
+  public void checkpoint() {
+    lock.writeLock().lock();
+    try {
+      if (explicitTransaction) {
+        throw new SqlExecutionException("cannot checkpoint inside a transaction");
+      }
+      pool.checkpoint();
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
+  /** Rolls back an open transaction, checkpoints and closes the files. */
   @Override
-  public synchronized void close() {
-    if (closed) {
-      return;
-    }
-    closed = true;
+  public void close() {
+    lock.writeLock().lock();
     try {
-      flush();
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (pool.inTransaction()) {
+        pool.rollback();
+      }
+      explicitTransaction = false;
+      try {
+        pool.checkpoint();
+      } finally {
+        wal.close();
+        pager.close();
+      }
     } finally {
-      pager.close();
+      for (int holds = lock.getWriteHoldCount(); holds > 0; holds--) {
+        lock.writeLock().unlock();
+      }
     }
   }
+
+  /** Checks that every tree is well formed and every index matches its table; for tests. */
+  public void verifyIntegrity() {
+    lock.readLock().lock();
+    try {
+      IntegrityCheck.run(catalog);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  // ---- statements ----
 
   private Result execute(Statement statement, Object[] params) {
-    BoundStatement bound = new Binder(catalog).bind(statement);
     try {
-      return run(bound, params);
+      return switch (statement) {
+        case Statement.Transaction t -> transaction(t);
+        case Statement.Select s -> query(s, params);
+        default -> change(statement, params);
+      };
     } catch (ArithmeticException e) {
       throw new SqlExecutionException("integer overflow", e);
     }
+  }
+
+  private Result query(Statement statement, Object[] params) {
+    lock.readLock().lock();
+    try {
+      requireOpen();
+      return run(new Binder(catalog).bind(statement), params);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /** Runs a statement that may write, in its own transaction unless one is open. */
+  private Result change(Statement statement, Object[] params) {
+    lock.writeLock().lock();
+    try {
+      requireOpen();
+      BoundStatement bound = new Binder(catalog).bind(statement);
+      if (explicitTransaction) {
+        return inTransaction(bound, params);
+      }
+      pool.begin();
+      try {
+        Result result = run(bound, params);
+        pool.commit();
+        return result;
+      } catch (RuntimeException | Error e) {
+        abort();
+        throw e;
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private Result inTransaction(BoundStatement bound, Object[] params) {
+    try {
+      return run(bound, params);
+    } catch (StorageException e) {
+      abort();
+      explicitTransaction = false;
+      lock.writeLock().unlock();
+      throw new SqlExecutionException("transaction rolled back: " + e.getMessage(), e);
+    }
+  }
+
+  private Result transaction(Statement.Transaction statement) {
+    switch (statement.action()) {
+      case BEGIN -> {
+        lock.writeLock().lock();
+        requireOpen();
+        if (explicitTransaction) {
+          lock.writeLock().unlock();
+          throw new SqlExecutionException("a transaction is already open");
+        }
+        pool.begin();
+        explicitTransaction = true;
+      }
+      case COMMIT -> {
+        requireOwnTransaction();
+        explicitTransaction = false;
+        try {
+          pool.commit();
+        } catch (RuntimeException | Error e) {
+          abort();
+          throw e;
+        } finally {
+          lock.writeLock().unlock();
+        }
+      }
+      case ROLLBACK -> {
+        requireOwnTransaction();
+        explicitTransaction = false;
+        try {
+          abort();
+        } finally {
+          lock.writeLock().unlock();
+        }
+      }
+    }
+    return Result.ofCount(0);
+  }
+
+  private void requireOwnTransaction() {
+    if (!explicitTransaction || !lock.isWriteLockedByCurrentThread()) {
+      throw new SqlExecutionException("no transaction is open in this session");
+    }
+  }
+
+  private void requireOpen() {
+    if (closed) {
+      throw new SqlExecutionException("the database is closed");
+    }
+  }
+
+  /** Discards the open transaction and the in-memory schema state that may depend on it. */
+  private void abort() {
+    pool.rollback();
+    catalog.reload();
   }
 
   private Result run(BoundStatement bound, Object[] params) {
@@ -140,7 +324,7 @@ public final class Engine implements AutoCloseable {
         yield Result.ofCount(0);
       }
       case BoundStatement.Transaction s ->
-          throw new SqlExecutionException(s.action() + " is not supported yet (milestone 5)");
+          throw new IllegalStateException("transaction statements are handled before binding");
       case BoundStatement.Explain s ->
           throw new SqlExecutionException("EXPLAIN is not supported yet (milestone 6)");
       case BoundStatement.Analyze s ->
@@ -162,10 +346,5 @@ public final class Engine implements AutoCloseable {
       plan.root().close();
     }
     return Result.ofRows(plan.names(), rows);
-  }
-
-  /** Checks that every tree is well formed and every index matches its table; for tests. */
-  public synchronized void verifyIntegrity() {
-    IntegrityCheck.run(catalog);
   }
 }
