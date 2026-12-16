@@ -34,9 +34,33 @@ public final class Pager implements AutoCloseable {
   private static final int HEADER_PAGE_ID = 0;
   private static final int NO_PAGE = 0;
 
+  /**
+   * Where the pager reads and writes the pages it manages itself: the header and the free list. By
+   * default this is the file; the buffer pool installs itself so that these pages take part in
+   * transactions like any other page.
+   */
+  interface PageIo {
+    void read(int pageId, ByteBuffer dst);
+
+    void write(int pageId, ByteBuffer src);
+  }
+
   private final FileChannel channel;
   private final FileLock lock;
   private final ByteBuffer scratch = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+  private final PageIo fileIo =
+      new PageIo() {
+        @Override
+        public void read(int pageId, ByteBuffer dst) {
+          readVerified(pageId, dst);
+        }
+
+        @Override
+        public void write(int pageId, ByteBuffer src) {
+          writeStamped(pageId, src);
+        }
+      };
+  private PageIo io = fileIo;
   private int pageCount;
   private int catalogRoot;
   private int freeListHead;
@@ -49,6 +73,15 @@ public final class Pager implements AutoCloseable {
 
   /** Opens the database file, creating it with an empty header if it does not exist. */
   public static Pager open(Path path) {
+    return open(path, null);
+  }
+
+  /**
+   * Opens the database file and first replays the committed transactions of the write-ahead log at
+   * {@code walPath}, if there is one. Until the log is replayed the file may be shorter than its
+   * header claims, because pages are written to the file after their commit is logged.
+   */
+  public static Pager open(Path path, Path walPath) {
     FileChannel channel = null;
     try {
       channel =
@@ -56,7 +89,11 @@ public final class Pager implements AutoCloseable {
               path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
       FileLock lock = lockExclusively(channel, path);
       Pager pager = new Pager(channel, lock);
-      pager.initialize();
+      pager.initialize(walPath == null);
+      if (walPath != null) {
+        Wal.recover(pager, walPath);
+        pager.verifyFileCoversHeader();
+      }
       return pager;
     } catch (IOException e) {
       closeQuietly(channel);
@@ -67,13 +104,29 @@ public final class Pager implements AutoCloseable {
     }
   }
 
-  private synchronized void initialize() throws IOException {
+  private synchronized void initialize(boolean strict) throws IOException {
     if (channel.size() == 0) {
       pageCount = 1;
       writeHeader();
       sync();
     } else {
-      loadHeader();
+      loadHeader(strict);
+    }
+  }
+
+  private synchronized void verifyFileCoversHeader() {
+    try {
+      long size = channel.size();
+      if (size % PageLayout.PAGE_SIZE != 0 || (long) pageCount * PageLayout.PAGE_SIZE > size) {
+        throw new CorruptPageException(
+            HEADER_PAGE_ID,
+            "header claims "
+                + pageCount
+                + " pages but the file holds "
+                + size / PageLayout.PAGE_SIZE);
+      }
+    } catch (IOException e) {
+      throw new StorageException("cannot read the file size", e);
     }
   }
 
@@ -141,7 +194,7 @@ public final class Pager implements AutoCloseable {
     requireOpen();
     if (freeListHead != NO_PAGE) {
       int pageId = freeListHead;
-      readVerified(pageId, scratch);
+      io.read(pageId, scratch);
       if (PageLayout.type(scratch) != PageType.FREE) {
         throw new CorruptPageException(pageId, "free list points to a page that is not free");
       }
@@ -151,7 +204,7 @@ public final class Pager implements AutoCloseable {
     }
     int pageId = pageCount;
     PageLayout.init(scratch, PageType.FREE);
-    writeStamped(pageId, scratch);
+    io.write(pageId, scratch);
     pageCount++;
     writeHeader();
     return pageId;
@@ -166,7 +219,7 @@ public final class Pager implements AutoCloseable {
     requireDataPageId(pageId);
     PageLayout.init(scratch, PageType.FREE);
     scratch.putInt(FREE_NEXT_OFFSET, freeListHead);
-    writeStamped(pageId, scratch);
+    io.write(pageId, scratch);
     freeListHead = pageId;
     writeHeader();
   }
@@ -180,13 +233,70 @@ public final class Pager implements AutoCloseable {
       if (++count > pageCount) {
         throw new CorruptPageException(pageId, "free list has a cycle");
       }
-      readVerified(pageId, scratch);
+      io.read(pageId, scratch);
       if (PageLayout.type(scratch) != PageType.FREE) {
         throw new CorruptPageException(pageId, "free list points to a page that is not free");
       }
       pageId = scratch.getInt(FREE_NEXT_OFFSET);
     }
     return count;
+  }
+
+  synchronized void setPageIo(PageIo pageIo) {
+    this.io = pageIo;
+  }
+
+  /** Re-reads the header through the current page I/O, for example after a rollback. */
+  synchronized void reloadHeader() {
+    try {
+      loadHeader(false);
+    } catch (IOException e) {
+      throw new StorageException("cannot read the header", e);
+    }
+  }
+
+  /** Reads a page of the file with its checksum verified; no range check, header page allowed. */
+  synchronized void readRaw(int pageId, ByteBuffer dst) {
+    requireOpen();
+    readVerified(pageId, dst);
+  }
+
+  /**
+   * Like {@link #readRaw} but for recovery and commit: a page beyond the end of the file or a page
+   * that is all zeros (a hole left by a later page extending the file) reads as zeros.
+   */
+  synchronized void readLenient(int pageId, ByteBuffer dst) {
+    requireOpen();
+    try {
+      long position = (long) pageId * PageLayout.PAGE_SIZE;
+      if (position + PageLayout.PAGE_SIZE > channel.size()) {
+        dst.clear();
+        dst.put(new byte[PageLayout.PAGE_SIZE]);
+        return;
+      }
+      requireFullPage(dst);
+      dst.clear();
+      while (dst.hasRemaining()) {
+        if (channel.read(dst, position + dst.position()) < 0) {
+          throw new CorruptPageException(pageId, "file is truncated");
+        }
+      }
+    } catch (IOException e) {
+      throw new StorageException("cannot read page " + pageId, e);
+    }
+    boolean zeros = true;
+    for (int i = 0; i < PageLayout.PAGE_SIZE && zeros; i++) {
+      zeros = dst.get(i) == 0;
+    }
+    if (!zeros && dst.getInt(PageLayout.CHECKSUM_OFFSET) != checksum(dst)) {
+      throw new CorruptPageException(pageId, "checksum mismatch");
+    }
+  }
+
+  /** Stamps the checksum and writes a page; no range check, header page allowed. */
+  synchronized void writeRaw(int pageId, ByteBuffer src) {
+    requireOpen();
+    writeStamped(pageId, src);
   }
 
   /** Forces all written data to stable storage. */
@@ -284,16 +394,16 @@ public final class Pager implements AutoCloseable {
     scratch.putInt(PAGE_COUNT_OFFSET, pageCount);
     scratch.putInt(CATALOG_ROOT_OFFSET, catalogRoot);
     scratch.putInt(FREE_LIST_HEAD_OFFSET, freeListHead);
-    writeStamped(HEADER_PAGE_ID, scratch);
+    io.write(HEADER_PAGE_ID, scratch);
   }
 
-  private synchronized void loadHeader() throws IOException {
+  private synchronized void loadHeader(boolean checkFileSize) throws IOException {
     long size = channel.size();
-    if (size < PageLayout.PAGE_SIZE || size % PageLayout.PAGE_SIZE != 0) {
+    if (checkFileSize && (size < PageLayout.PAGE_SIZE || size % PageLayout.PAGE_SIZE != 0)) {
       throw new CorruptPageException(
           HEADER_PAGE_ID, "file size " + size + " is not a multiple of the page size");
     }
-    readVerified(HEADER_PAGE_ID, scratch);
+    io.read(HEADER_PAGE_ID, scratch);
     byte[] magic = new byte[MAGIC.length];
     scratch.get(MAGIC_OFFSET, magic);
     if (!Arrays.equals(magic, MAGIC)) {
@@ -310,7 +420,7 @@ public final class Pager implements AutoCloseable {
     pageCount = scratch.getInt(PAGE_COUNT_OFFSET);
     catalogRoot = scratch.getInt(CATALOG_ROOT_OFFSET);
     freeListHead = scratch.getInt(FREE_LIST_HEAD_OFFSET);
-    if (pageCount < 1 || (long) pageCount * PageLayout.PAGE_SIZE > size) {
+    if (pageCount < 1 || (checkFileSize && (long) pageCount * PageLayout.PAGE_SIZE > size)) {
       throw new CorruptPageException(
           HEADER_PAGE_ID,
           "header claims "
