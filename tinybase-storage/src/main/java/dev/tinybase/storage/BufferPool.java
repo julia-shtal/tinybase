@@ -1,7 +1,9 @@
 package dev.tinybase.storage;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -13,18 +15,48 @@ import java.util.Map;
  * victims are written back before reuse. All methods are synchronized; callers coordinate access to
  * the content of a pinned page themselves.
  *
- * <p>The pool does not own the pager: closing the pager is the caller's job, after {@link
- * #flushAll()}.
+ * <p>The pool also carries the pager's own pages (header and free list), so allocation, freeing and
+ * the catalog root change through frames like any other page.
+ *
+ * <h2>Transactions</h2>
+ *
+ * With a {@link Wal} attached ({@link #attachWal}), every change must happen between {@link
+ * #begin()} and {@link #commit()} or {@link #rollback()}. The policy is no-steal, force-log-at-
+ * commit:
+ *
+ * <ul>
+ *   <li>A frame dirtied by the open transaction is never evicted or written to the data file, so
+ *       the file keeps the state before the transaction. A transaction can therefore change at most
+ *       as many pages as the pool has frames.
+ *   <li>A frame that was already dirty from an earlier committed transaction is written to the file
+ *       when the new transaction first pins or overwrites it, so the file holds the exact before
+ *       image of every page the transaction changes.
+ *   <li>{@link #commit()} compares each changed page with the file, logs the changed byte ranges
+ *       and a commit record, and forces the log. Only then are the changes durable; the pages
+ *       themselves are written later by eviction or by a checkpoint.
+ *   <li>{@link #rollback()} drops the changed frames; the next access reads the old state.
+ * </ul>
+ *
+ * <p>Without a WAL the pool behaves like a plain cache and every change is immediately eligible for
+ * write-back.
  */
 public final class BufferPool {
+
+  private static final int DIFF_MERGE_GAP = 16;
 
   private final Pager pager;
   private final Frame[] frames;
   private final Map<Integer, Frame> pageTable = new HashMap<>();
+  private final ByteBuffer scratch = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+  private Wal wal;
+  private long checkpointBytes = Long.MAX_VALUE;
+  private boolean inTransaction;
   private int clockHand;
   private long hits;
   private long misses;
   private long evictions;
+  private long commits;
+  private long checkpoints;
 
   public BufferPool(Pager pager, int frameCount) {
     if (frameCount < 1) {
@@ -35,10 +67,23 @@ public final class BufferPool {
     for (int i = 0; i < frameCount; i++) {
       frames[i] = new Frame();
     }
+    pager.setPageIo(new PoolIo());
+  }
+
+  /**
+   * Turns on transactions. After this, changing a page outside {@link #begin()} fails. The log is
+   * emptied by a checkpoint once it grows beyond {@code checkpointBytes}.
+   */
+  public synchronized void attachWal(Wal wal, long checkpointBytes) {
+    this.wal = wal;
+    this.checkpointBytes = checkpointBytes;
   }
 
   /** Pins page {@code pageId}, reading it from disk if it is not cached. */
   public synchronized PinnedPage fetch(int pageId) {
+    if (pageId <= 0) {
+      throw new IllegalArgumentException("page id " + pageId + " is not a data page");
+    }
     Frame frame = pageTable.get(pageId);
     if (frame != null) {
       hits++;
@@ -62,43 +107,120 @@ public final class BufferPool {
    * and returns it pinned, zeroed, typed and marked dirty.
    */
   public synchronized PinnedPage allocate(PageType type) {
-    Frame frame = claimFrame();
-    int pageId;
-    try {
-      pageId = pager.allocate();
-    } catch (RuntimeException e) {
-      frame.pageId = Frame.EMPTY;
-      throw e;
-    }
+    requireWritable();
+    int pageId = pager.allocate();
+    Frame frame = frameFor(pageId, true);
+    beforeWrite(frame);
     PageLayout.init(frame.buffer, type);
-    frame.pageId = pageId;
-    frame.dirty = true;
-    pageTable.put(pageId, frame);
+    makeDirty(frame);
     return pin(frame);
   }
 
-  /** Discards the cached copy of a page without writing it and returns the page to the pager. */
+  /** Puts a page on the free list. Its content is replaced by a free-page image. */
   public synchronized void free(int pageId) {
+    requireWritable();
     Frame frame = pageTable.get(pageId);
-    if (frame != null) {
-      if (frame.pinCount > 0) {
-        throw new IllegalStateException("page " + pageId + " is pinned");
-      }
-      pageTable.remove(pageId);
-      frame.pageId = Frame.EMPTY;
-      frame.dirty = false;
-      frame.referenced = false;
+    if (frame != null && frame.pinCount > 0) {
+      throw new IllegalStateException("page " + pageId + " is pinned");
     }
     pager.free(pageId);
   }
 
-  /** Writes every dirty page to the file and syncs it. */
+  /** Writes every dirty page to the file and syncs it. Not allowed inside a transaction. */
   public synchronized void flushAll() {
+    if (inTransaction) {
+      throw new IllegalStateException("cannot flush inside a transaction");
+    }
     for (Frame frame : frames) {
       writeBackIfDirty(frame);
     }
     pager.sync();
   }
+
+  // ---- transactions ----
+
+  /** Starts the transaction; changes are private to it until {@link #commit()}. */
+  public synchronized void begin() {
+    requireWal();
+    if (inTransaction) {
+      throw new IllegalStateException("a transaction is already open");
+    }
+    inTransaction = true;
+  }
+
+  public synchronized boolean inTransaction() {
+    return inTransaction;
+  }
+
+  /**
+   * Makes the changes of the transaction durable. If this throws, the transaction is still open and
+   * should be rolled back.
+   */
+  public synchronized void commit() {
+    requireTransaction();
+    List<Wal.PageChange> changes = new ArrayList<>();
+    List<Frame> changed = new ArrayList<>();
+    for (Frame frame : frames) {
+      if (frame.txnDirty) {
+        changed.add(frame);
+      }
+    }
+    changed.sort((a, b) -> Integer.compare(a.pageId, b.pageId));
+    long lsn = wal.nextLsn();
+    for (Frame frame : changed) {
+      PageLayout.setLsn(frame.buffer, lsn);
+      pager.readLenient(frame.pageId, scratch);
+      diff(frame.pageId, scratch, frame.buffer, changes);
+    }
+    if (!changes.isEmpty()) {
+      wal.commit(changes);
+    }
+    for (Frame frame : changed) {
+      frame.txnDirty = false;
+    }
+    inTransaction = false;
+    commits++;
+    if (wal.size() > checkpointBytes) {
+      checkpoint();
+    }
+  }
+
+  /** Throws away every change of the open transaction. */
+  public synchronized void rollback() {
+    requireTransaction();
+    for (Frame frame : frames) {
+      if (frame.txnDirty) {
+        if (frame.pinCount > 0) {
+          throw new IllegalStateException("page " + frame.pageId + " is still pinned");
+        }
+        pageTable.remove(frame.pageId);
+        frame.pageId = Frame.EMPTY;
+        frame.txnDirty = false;
+        frame.dirty = false;
+        frame.referenced = false;
+      }
+    }
+    inTransaction = false;
+    pager.reloadHeader();
+  }
+
+  /** Writes all pages to the data file, syncs it and empties the log. */
+  public synchronized void checkpoint() {
+    requireWal();
+    flushAll();
+    wal.reset();
+    checkpoints++;
+  }
+
+  public synchronized long commits() {
+    return commits;
+  }
+
+  public synchronized long checkpoints() {
+    return checkpoints;
+  }
+
+  // ---- statistics ----
 
   public synchronized long hits() {
     return hits;
@@ -127,7 +249,10 @@ public final class BufferPool {
     return count;
   }
 
+  // ---- internals ----
+
   private PinnedPage pin(Frame frame) {
+    beforeWrite(frame);
     frame.pinCount++;
     frame.referenced = true;
     return new PinnedPage(this, frame, frame.pageId, frame.buffer.duplicate());
@@ -140,12 +265,96 @@ public final class BufferPool {
     frame.pinCount--;
   }
 
+  synchronized void markDirty(Frame frame) {
+    requireWritable();
+    makeDirty(frame);
+  }
+
+  private void makeDirty(Frame frame) {
+    frame.dirty = true;
+    if (inTransaction) {
+      frame.txnDirty = true;
+    }
+  }
+
+  /**
+   * Called before a page may be modified inside a transaction: a frame holding changes of earlier
+   * transactions goes to the file first, so that the file has the before image.
+   */
+  private void beforeWrite(Frame frame) {
+    if (inTransaction && frame.dirty && !frame.txnDirty) {
+      writeBackIfDirty(frame);
+    }
+  }
+
+  private void requireWal() {
+    if (wal == null) {
+      throw new IllegalStateException("no write-ahead log is attached");
+    }
+  }
+
+  private void requireTransaction() {
+    requireWal();
+    if (!inTransaction) {
+      throw new IllegalStateException("no transaction is open");
+    }
+  }
+
+  private void requireWritable() {
+    if (wal != null && !inTransaction) {
+      throw new IllegalStateException("pages can only be changed inside a transaction");
+    }
+  }
+
+  /** Returns the frame of a page of any kind, loading it unless it is about to be overwritten. */
+  private Frame frameFor(int pageId, boolean load) {
+    Frame frame = pageTable.get(pageId);
+    if (frame == null) {
+      frame = claimFrame();
+      if (load) {
+        try {
+          pager.readRaw(pageId, frame.buffer);
+        } catch (RuntimeException e) {
+          frame.pageId = Frame.EMPTY;
+          throw e;
+        }
+      }
+      frame.pageId = pageId;
+      pageTable.put(pageId, frame);
+    }
+    frame.referenced = true;
+    return frame;
+  }
+
+  /** Appends to {@code out} the byte ranges where {@code now} differs from {@code before}. */
+  private static void diff(
+      int pageId, ByteBuffer before, ByteBuffer now, List<Wal.PageChange> out) {
+    int i = PageLayout.TYPE_OFFSET;
+    while (i < PageLayout.PAGE_SIZE) {
+      if (before.get(i) == now.get(i)) {
+        i++;
+        continue;
+      }
+      int start = i;
+      int end = i;
+      while (i < PageLayout.PAGE_SIZE && i - end <= DIFF_MERGE_GAP) {
+        if (before.get(i) != now.get(i)) {
+          end = i;
+        }
+        i++;
+      }
+      byte[] bytes = new byte[end - start + 1];
+      now.get(start, bytes);
+      out.add(new Wal.PageChange(pageId, start, bytes));
+    }
+  }
+
   /** Finds a frame to reuse, writing back and unmapping its old page. */
   private Frame claimFrame() {
     for (int step = 0; step < 2 * frames.length; step++) {
       Frame frame = frames[clockHand];
       clockHand = (clockHand + 1) % frames.length;
-      if (frame.pinCount > 0) {
+      if (frame.pinCount > 0 || frame.txnDirty) {
         continue;
       }
       if (frame.pageId == Frame.EMPTY) {
@@ -166,8 +375,30 @@ public final class BufferPool {
 
   private void writeBackIfDirty(Frame frame) {
     if (frame.pageId != Frame.EMPTY && frame.dirty) {
-      pager.writePage(frame.pageId, frame.buffer);
+      pager.writeRaw(frame.pageId, frame.buffer);
       frame.dirty = false;
+    }
+  }
+
+  /** The pager's header and free-list pages live in frames like all others. */
+  private final class PoolIo implements Pager.PageIo {
+    @Override
+    public void read(int pageId, ByteBuffer dst) {
+      synchronized (BufferPool.this) {
+        Frame frame = frameFor(pageId, true);
+        dst.put(0, frame.buffer, 0, PageLayout.PAGE_SIZE);
+      }
+    }
+
+    @Override
+    public void write(int pageId, ByteBuffer src) {
+      synchronized (BufferPool.this) {
+        requireWritable();
+        Frame frame = frameFor(pageId, false);
+        beforeWrite(frame);
+        frame.buffer.put(0, src, 0, PageLayout.PAGE_SIZE);
+        makeDirty(frame);
+      }
     }
   }
 
@@ -180,9 +411,6 @@ public final class BufferPool {
     int pinCount;
     boolean referenced;
     boolean dirty;
-  }
-
-  synchronized void markDirty(Frame frame) {
-    frame.dirty = true;
+    boolean txnDirty;
   }
 }

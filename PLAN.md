@@ -65,7 +65,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** **differential tests vs SQLite**: random schemas, data and queries (from a generator restricted to the supported subset) give identical results (ordered by all columns when there's no ORDER BY).
 
 ### M5: Transactions and WAL
-- [ ] WAL, commit/rollback, checkpoints, recovery; concurrency decision recorded.
+- [x] WAL, commit/rollback, checkpoints, recovery; concurrency decision recorded.
 **Accept:** crash test harness: child JVM runs random transactions, is killed with `kill -9` at random moments (100+ iterations); after restart all committed transactions are present and no uncommitted ones are.
 
 ### M6: Planner and EXPLAIN

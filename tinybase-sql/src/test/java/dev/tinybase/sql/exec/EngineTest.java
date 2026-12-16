@@ -353,7 +353,7 @@ class EngineTest {
     for (int i = 0; i < 500; i++) {
       engine.execute("INSERT INTO big VALUES (?, ?)", i, filler);
     }
-    engine.flush();
+    engine.checkpoint();
     long size = dir.resolve("test.tbdb").toFile().length();
 
     engine.execute("DROP TABLE big");
@@ -361,7 +361,7 @@ class EngineTest {
     for (int i = 0; i < 500; i++) {
       engine.execute("INSERT INTO big VALUES (?, ?)", i, filler);
     }
-    engine.flush();
+    engine.checkpoint();
 
     assertThat(dir.resolve("test.tbdb").toFile().length()).isEqualTo(size);
   }
@@ -377,10 +377,7 @@ class EngineTest {
   }
 
   @Test
-  void unsupportedStatementsSayWhen() {
-    assertThatThrownBy(() -> engine.execute("BEGIN"))
-        .isInstanceOf(SqlExecutionException.class)
-        .hasMessageContaining("milestone 5");
+  void explainAndAnalyzeSayWhenTheyArrive() {
     engine.execute("CREATE TABLE t (a INT)");
     assertThatThrownBy(() -> engine.execute("EXPLAIN SELECT * FROM t"))
         .hasMessageContaining("milestone 6");

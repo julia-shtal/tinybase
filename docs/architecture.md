@@ -51,3 +51,15 @@ flowchart TB
 ```
 
 `TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. The planner has one fixed plan shape until M6.
+
+## Transactions and recovery
+```mermaid
+flowchart LR
+  Engine -->|BEGIN / COMMIT / ROLLBACK| Pool[BufferPool]
+  Pool -->|changed pages stay here until commit| Frames[(frames: txnDirty)]
+  Pool -->|commit: byte-range diffs + COMMIT, fsync| Wal[(tinybase.tbdb-wal)]
+  Pool -->|evict committed pages, checkpoint| Pager --> File[(tinybase.tbdb)]
+  Wal -->|open: replay committed transactions| Pager
+```
+
+The pager's header and free-list pages go through the same frames, so one mechanism covers data, allocation and the catalog root. The engine adds a reader-writer lock: readers share, a writer or an open transaction is exclusive.

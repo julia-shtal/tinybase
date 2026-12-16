@@ -2,7 +2,7 @@
 
 An embeddable relational database in pure Java 21 with no runtime dependencies: page-based storage engine, B+trees, write-ahead log, transactions, SQL parser, cost-based planner and a CLI.
 
-> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end) and 4 (execution) are done; see [PLAN.md](PLAN.md) for the roadmap.
+> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end), 4 (execution) and 5 (transactions and WAL) are done; see [PLAN.md](PLAN.md) for the roadmap.
 
 ## Run locally
 Requires JDK 21 or newer.
@@ -20,6 +20,7 @@ git clone <repo-url> tinybase && cd tinybase
 | Integration tests only | `./mvnw verify -pl tinybase-it -am` |
 | Format sources | `./mvnw spotless:apply` |
 | Check formatting only | `./mvnw spotless:check` |
+| Crash test with more kills | `./mvnw verify -pl tinybase-it -am -Dtinybase.crash.iterations=300` |
 | Differential test with more workloads | `./mvnw verify -pl tinybase-it -am -Dtinybase.diff.iterations=500` |
 | Replay one failing differential workload | `./mvnw verify -pl tinybase-it -am -Dtinybase.diff.seed=<seed> -Dtinybase.diff.iterations=1` |
 | Rewrite parser golden files (then review the diff) | `./mvnw test -pl tinybase-sql -am -Dgolden.update=true` |
@@ -100,9 +101,24 @@ try (Engine db = Engine.open(Path.of("shop.tbdb"))) {
 - **Storage of tables.** A table is a B+tree keyed by its primary key (or a hidden row id). Keys are encoded so that byte order equals SQL order (`KeyCodec`); a row is a null bitmap, fixed-width fields, then text offsets and data (`RowCodec`). A secondary index is a second tree whose keys are the indexed columns followed by the row key; UNIQUE constraints are hidden unique indexes.
 - **Catalog.** One more B+tree, rooted at the catalog page id in the file header, holds every table and index definition with the root page of its tree. Reopening the file reads it back.
 - **Queries.** The binder's output becomes a tree of Volcano operators (`open/next/close`): `Scan`, `NestedLoopJoin` (inner and left), `Filter`, `HashAggregate` (COUNT, SUM, AVG, MIN, MAX, DISTINCT), `Project`, `Distinct`, `Sort` and `Limit`. `ORDER BY` spills sorted runs to temporary files when its memory budget is exceeded and merges them.
-- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing. Transactions, durability and crash recovery arrive with the WAL in M5, and index use and `EXPLAIN` in M6; until then data is written on `close()` or `flush()`.
+- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing even inside a transaction. Index use and `EXPLAIN` arrive in M6.
 
 The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schemas, rows and statements (joins, grouping, DISTINCT, LIMIT/OFFSET, NULLs, constraint violations, UPDATE and DELETE), runs each on TinyBase and on SQLite, and requires identical rows, affected counts and success or failure; it also compares the tables after reopening the file. The default run is 60 workloads, and 400 workloads (about 33,000 queries) agreed with SQLite when this milestone was finished.
+
+### Transactions and recovery
+Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: queries run in parallel, a writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive, so readers never see uncommitted rows.
+
+```
+database file  tinybase.tbdb      pages, checksummed, written lazily
+log file       tinybase.tbdb-wal  header | record* where record = length, crc32c, PAGE(page id, offset, bytes) ... COMMIT
+```
+
+- **No-steal.** Pages changed by an open transaction stay in the buffer pool and are never written to the data file, so the file always holds the state before the transaction. That is why there is no undo: `ROLLBACK` drops the changed frames. The limit is that one transaction can change at most as many pages as the pool has frames.
+- **Commit.** For every changed page the pool compares the page with the file, builds records for the byte ranges that differ, appends them with a commit record in a single write and forces the log. Then the transaction is durable; the pages themselves are written later by eviction or a checkpoint.
+- **Checkpoint.** When the log passes 4 MiB (and on close) all dirty pages are written, the data file is synced and the log is emptied.
+- **Recovery.** On open, the committed transactions in the log are replayed into the file in order; a transaction without a complete commit record (a torn tail, or a crash before the commit was logged) is ignored. Replay only sets bytes to their committed values, so it can be interrupted and repeated. The header page and the free list are ordinary pages in the log too, so allocations and the catalog root are recovered with the data.
+
+The acceptance test (`CrashRecoveryTest` in `tinybase-it`) starts a child JVM that commits random transactions (inserts, deletes, transfers, large values, rollbacks), kills it without warning after a random time, reopens the same file and checks that every acknowledged transaction is there, at most one more is, and that all tables equal a model that applied exactly those transactions. It repeats this 100 times on one file, so each round recovers from the previous kill; in 150 rounds with different seeds, 89 kills left log records to replay and the result was always correct. `TransactionTest` covers the storage layer with random B+tree operations, rollbacks and simulated crashes, torn log tails and damaged records.
 
 ## Design decisions
 Logged in [docs/DECISIONS.md](docs/DECISIONS.md).

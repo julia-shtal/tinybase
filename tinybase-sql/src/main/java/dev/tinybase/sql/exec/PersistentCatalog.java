@@ -59,6 +59,13 @@ final class PersistentCatalog implements Catalog {
     return Optional.ofNullable(indexes.get(name)).map(IndexInfo::schema);
   }
 
+  /** Forgets the in-memory schema and reads it again, after a rollback. */
+  void reload() {
+    tables.clear();
+    indexes.clear();
+    load();
+  }
+
   TableInfo tableInfo(String name) {
     TableInfo info = tables.get(name);
     if (info == null) {
