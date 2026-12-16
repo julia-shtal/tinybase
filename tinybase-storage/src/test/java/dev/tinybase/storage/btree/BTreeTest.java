@@ -367,6 +367,33 @@ class BTreeTest {
     return bytes(("value-" + i + "-").repeat(30));
   }
 
+  @Test
+  void lastKeyIsTheLargestKey() {
+    assertThat(tree.lastKey()).isEmpty();
+    for (int i = 0; i < 2000; i++) {
+      tree.put(key(i), bytes("v" + i));
+    }
+
+    assertThat(tree.lastKey()).hasValue(key(1999));
+    tree.delete(key(1999));
+    assertThat(tree.lastKey()).hasValue(key(1998));
+  }
+
+  @Test
+  void destroyReturnsEveryPageToTheFreeList() {
+    int pagesBefore = pager.pageCount() - pager.freePageCount();
+    BTree big = BTree.create(pool);
+    for (int i = 0; i < 3000; i++) {
+      big.put(key(i), bytes("value " + i));
+    }
+    big.put(key(5000), pattern(20_000));
+    assertThat(big.verify().overflowPages()).isPositive();
+
+    big.destroy();
+
+    assertThat(pager.pageCount() - pager.freePageCount()).isEqualTo(pagesBefore);
+  }
+
   static byte[] bytes(String s) {
     return s.getBytes(StandardCharsets.UTF_8);
   }
