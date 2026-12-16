@@ -53,7 +53,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** stress test with random page writes/reads under a 16-frame pool; checksums verified.
 
 ### M2: B+tree
-- [ ] Insert, delete (with merge/redistribute), point lookup, range scan cursors; overflow pages.
+- [x] Insert, delete (with merge/redistribute), point lookup, range scan cursors; overflow pages.
 **Accept:** property tests: random operation sequences checked against `TreeMap`; tree invariants checked after every operation.
 
 ### M3: SQL front end
