@@ -112,7 +112,12 @@ class DifferentialTest {
           both(mine, lite, insert, insert, log);
         }
       }
+      boolean analyzes = random.nextInt(3) == 0;
       for (int n = 0; n < STATEMENTS; n++) {
+        if (analyzes && random.nextInt(15) == 0) {
+          mine.execute("ANALYZE");
+          log.add("ANALYZE");
+        }
         Table table = tables.get(random.nextInt(tables.size()));
         int pick = random.nextInt(20);
         String statement;

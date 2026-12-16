@@ -156,7 +156,7 @@ final class RandomSql {
   /** A SELECT whose result order is fully determined. */
   String select(List<Table> tables) {
     int kind = random.nextInt(10);
-    scope = sources(tables, kind < 3 ? 2 + random.nextInt(2) : 1);
+    scope = sources(tables, kind < 3 ? 2 + random.nextInt(3) : 1);
     String from = fromClause();
     return kind >= 3 && kind < 6 ? aggregateQuery(from) : plainQuery(from);
   }
@@ -351,7 +351,7 @@ final class RandomSql {
     if (depth <= 0) {
       return random.nextBoolean() ? columnOrLiteral(SqlType.BOOL) : comparisonOf(0);
     }
-    return switch (random.nextInt(9)) {
+    return switch (random.nextInt(12)) {
       case 0 -> "(" + bool(depth - 1) + " AND " + bool(depth - 1) + ")";
       case 1 -> "(" + bool(depth - 1) + " OR " + bool(depth - 1) + ")";
       case 2 -> "(NOT " + bool(depth - 1) + ")";
@@ -370,8 +370,24 @@ final class RandomSql {
               + "')";
       case 5 -> inList(depth);
       case 6 -> between(depth);
+      case 7, 8, 9 -> indexable();
       default -> comparisonOf(depth - 1);
     };
+  }
+
+  /** A column compared with a literal or, sometimes, with a column of another source. */
+  private String indexable() {
+    SqlType type = TYPES[random.nextInt(TYPES.length)];
+    String column = column(type);
+    if (column == null) {
+      return "(" + literal(type) + " " + comparison() + " " + literal(type) + ")";
+    }
+    String other = type != SqlType.BOOL && random.nextInt(4) == 0 ? column(type) : null;
+    String value = other != null ? other : literal(type);
+    String op = type == SqlType.BOOL ? (random.nextBoolean() ? "=" : "<>") : comparison();
+    return random.nextBoolean()
+        ? "(" + column + " " + op + " " + value + ")"
+        : "(" + value + " " + op + " " + column + ")";
   }
 
   private String comparisonOf(int depth) {

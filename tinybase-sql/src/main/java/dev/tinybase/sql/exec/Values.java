@@ -72,6 +72,21 @@ final class Values {
     };
   }
 
+  /**
+   * Converts a value to the type of an indexed column so that it can be encoded as a key, or
+   * returns null if no value of that column can be equal to it (for example 2.5 and an INT column).
+   */
+  static Object fit(Object value, SqlType type) {
+    return switch (type) {
+      case INT -> value instanceof Long ? value : null;
+      case DOUBLE ->
+          value instanceof Double ? value : value instanceof Long l ? (Object) (double) l : null;
+      case TEXT -> value instanceof String ? value : null;
+      case BOOL -> value instanceof Boolean ? value : null;
+      case UNKNOWN -> null;
+    };
+  }
+
   /** Turns -0.0 into 0.0 so that equal numbers also hash and encode alike. */
   static double noNegativeZero(double value) {
     return value + 0.0;

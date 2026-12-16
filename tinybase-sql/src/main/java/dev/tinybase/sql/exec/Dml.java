@@ -4,7 +4,6 @@ import dev.tinybase.sql.bind.BoundExpr;
 import dev.tinybase.sql.bind.BoundStatement;
 import dev.tinybase.sql.catalog.Column;
 import dev.tinybase.sql.exec.ExprCompiler.Eval;
-import dev.tinybase.storage.btree.BTreeCursor;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -94,9 +93,12 @@ final class Dml {
     Eval predicate =
         where == null ? null : new ExprCompiler(new int[] {0}, Map.of(), params).compile(where);
     List<Match> matches = new ArrayList<>();
-    BTreeCursor cursor = table.scan();
-    while (cursor.next()) {
-      Object[] row = table.decode(cursor.value());
+    Access.RowCursor cursor =
+        Planner.accessFor(table, where)
+            .prepare(new ExprCompiler(new int[] {0}, Map.of(), params))
+            .open(new Object[0]);
+    Object[] row;
+    while ((row = cursor.next()) != null) {
       if (predicate == null || Boolean.TRUE.equals(predicate.eval(row))) {
         matches.add(new Match(cursor.key(), row));
       }

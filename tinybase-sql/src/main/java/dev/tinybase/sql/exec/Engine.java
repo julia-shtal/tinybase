@@ -2,6 +2,7 @@ package dev.tinybase.sql.exec;
 
 import dev.tinybase.sql.ast.Statement;
 import dev.tinybase.sql.bind.Binder;
+import dev.tinybase.sql.bind.BoundExpr;
 import dev.tinybase.sql.bind.BoundStatement;
 import dev.tinybase.sql.parser.Parser;
 import dev.tinybase.storage.BufferPool;
@@ -12,6 +13,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -185,6 +187,7 @@ public final class Engine implements AutoCloseable {
       return switch (statement) {
         case Statement.Transaction t -> transaction(t);
         case Statement.Select s -> query(s, params);
+        case Statement.Explain e -> query(e, params);
         default -> change(statement, params);
       };
     } catch (ArithmeticException e) {
@@ -327,26 +330,64 @@ public final class Engine implements AutoCloseable {
       }
       case BoundStatement.Transaction s ->
           throw new IllegalStateException("transaction statements are handled before binding");
-      case BoundStatement.Explain s ->
-          throw new SqlExecutionException("EXPLAIN is not supported yet (milestone 6)");
-      case BoundStatement.Analyze s ->
-          throw new SqlExecutionException("ANALYZE is not supported yet (milestone 6)");
+      case BoundStatement.Explain s -> explain(s.statement());
+      case BoundStatement.Analyze s -> analyze(s);
     };
   }
 
   private Result select(BoundStatement.Select select, Object[] params) {
-    SelectPlanner.Plan plan =
-        new SelectPlanner(catalog, params, options.sortMemoryBytes(), tempDir).plan(select);
+    Planner.Plan plan = new Planner(catalog).plan(select);
+    Operator root = plan.root().build(new PlanNode.Env(params, options.sortMemoryBytes(), tempDir));
     List<Object[]> rows = new ArrayList<>();
-    plan.root().open();
+    root.open();
     try {
       Object[] row;
-      while ((row = plan.root().next()) != null) {
+      while ((row = root.next()) != null) {
         rows.add(row.length == plan.width() ? row : Arrays.copyOf(row, plan.width()));
       }
     } finally {
-      plan.root().close();
+      root.close();
     }
     return Result.ofRows(plan.names(), rows);
+  }
+
+  private Result analyze(BoundStatement.Analyze analyze) {
+    List<TableInfo> targets =
+        analyze.table() == null
+            ? catalog.allTables()
+            : List.of(catalog.tableInfo(analyze.table().name()));
+    for (TableInfo table : targets) {
+      catalog.analyze(table);
+    }
+    return Result.ofCount(targets.size());
+  }
+
+  /** The plan of a statement as one text line per row, with estimated rows and cost. */
+  private Result explain(BoundStatement statement) {
+    List<String> lines =
+        switch (statement) {
+          case BoundStatement.Select s -> new Planner(catalog).plan(s).root().describe();
+          case BoundStatement.Update s -> modification("Update", s.table().name(), s.where());
+          case BoundStatement.Delete s -> modification("Delete", s.table().name(), s.where());
+          case BoundStatement.Insert s ->
+              List.of("Insert into " + s.table().name() + " (" + s.rows().size() + " rows)");
+          default -> List.of(statement.getClass().getSimpleName());
+        };
+    List<Object[]> rows = lines.stream().map(line -> new Object[] {line}).toList();
+    return Result.ofRows(List.of("plan"), rows);
+  }
+
+  private List<String> modification(String verb, String table, BoundExpr where) {
+    Access access = Planner.accessFor(catalog.tableInfo(table), where);
+    String filter = where == null ? "" : " filter " + Exprs.text(where, List.of(table));
+    return List.of(
+        verb + " " + table,
+        String.format(
+            Locale.ROOT,
+            "  %s%s  (rows=%.0f cost=%.1f)",
+            access.describe(List.of(table)),
+            filter,
+            access.matched,
+            access.cost));
   }
 }

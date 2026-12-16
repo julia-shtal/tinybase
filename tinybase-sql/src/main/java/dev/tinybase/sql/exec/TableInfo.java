@@ -20,6 +20,9 @@ final class TableInfo {
   final List<SqlType> types;
   private long nextRowid = -1;
 
+  /** Result of the last ANALYZE, or null; replaced as a whole. */
+  volatile TableStats stats;
+
   TableInfo(TableSchema schema, BTree tree) {
     this.schema = schema;
     this.tree = tree;

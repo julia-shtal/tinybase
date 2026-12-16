@@ -377,14 +377,6 @@ class EngineTest {
   }
 
   @Test
-  void explainAndAnalyzeSayWhenTheyArrive() {
-    engine.execute("CREATE TABLE t (a INT)");
-    assertThatThrownBy(() -> engine.execute("EXPLAIN SELECT * FROM t"))
-        .hasMessageContaining("milestone 6");
-    assertThatThrownBy(() -> engine.execute("ANALYZE")).hasMessageContaining("milestone 6");
-  }
-
-  @Test
   void dataAndSchemaSurviveReopen() {
     people();
     engine.execute("CREATE INDEX person_city ON person (city)");
