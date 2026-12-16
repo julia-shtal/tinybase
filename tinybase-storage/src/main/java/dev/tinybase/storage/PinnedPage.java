@@ -1,0 +1,56 @@
+package dev.tinybase.storage;
+
+import java.nio.ByteBuffer;
+
+/**
+ * A page held in the buffer pool. The page cannot be evicted until this handle is closed. Closing
+ * more than once is harmless.
+ */
+public final class PinnedPage implements AutoCloseable {
+
+  private final BufferPool pool;
+  private final BufferPool.Frame frame;
+  private final int pageId;
+  private final ByteBuffer buffer;
+  private boolean closed;
+
+  PinnedPage(BufferPool pool, BufferPool.Frame frame, int pageId, ByteBuffer buffer) {
+    this.pool = pool;
+    this.frame = frame;
+    this.pageId = pageId;
+    this.buffer = buffer;
+  }
+
+  public int pageId() {
+    return pageId;
+  }
+
+  /**
+   * The page content, {@link PageLayout#PAGE_SIZE} bytes. Use absolute get/put methods; call {@link
+   * #markDirty()} after modifying it.
+   */
+  public ByteBuffer buffer() {
+    requireOpen();
+    return buffer;
+  }
+
+  /** Records that the page was modified so that it is written back before eviction. */
+  public void markDirty() {
+    requireOpen();
+    pool.markDirty(frame);
+  }
+
+  @Override
+  public void close() {
+    if (!closed) {
+      closed = true;
+      pool.unpin(frame);
+    }
+  }
+
+  private void requireOpen() {
+    if (closed) {
+      throw new IllegalStateException("page " + pageId + " is no longer pinned");
+    }
+  }
+}

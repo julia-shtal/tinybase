@@ -49,7 +49,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 - [x] Modules, CI, Spotless, JaCoCo, jqwik.
 
 ### M1: Pager and buffer pool
-- [ ] File header, page allocation, free list, CRC; buffer pool with pin/unpin and clock eviction.
+- [x] File header, page allocation, free list, CRC; buffer pool with pin/unpin and clock eviction.
 **Accept:** stress test with random page writes/reads under a 16-frame pool; checksums verified.
 
 ### M2: B+tree
