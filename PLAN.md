@@ -61,7 +61,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** parser golden tests; error messages tested.
 
 ### M4: Execution
-- [ ] Catalog stored in system tables; DDL; INSERT/SELECT/UPDATE/DELETE with operators listed above; aggregates; joins; ORDER BY with external sort.
+- [x] Catalog stored in system tables; DDL; INSERT/SELECT/UPDATE/DELETE with operators listed above; aggregates; joins; ORDER BY with external sort.
 **Accept:** **differential tests vs SQLite**: random schemas, data and queries (from a generator restricted to the supported subset) give identical results (ordered by all columns when there's no ORDER BY).
 
 ### M5: Transactions and WAL

@@ -2,7 +2,7 @@
 
 An embeddable relational database in pure Java 21 with no runtime dependencies: page-based storage engine, B+trees, write-ahead log, transactions, SQL parser, cost-based planner and a CLI.
 
-> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree) and 3 (SQL front end) are done; see [PLAN.md](PLAN.md) for the roadmap.
+> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end) and 4 (execution) are done; see [PLAN.md](PLAN.md) for the roadmap.
 
 ## Run locally
 Requires JDK 21 or newer.
@@ -20,6 +20,8 @@ git clone <repo-url> tinybase && cd tinybase
 | Integration tests only | `./mvnw verify -pl tinybase-it -am` |
 | Format sources | `./mvnw spotless:apply` |
 | Check formatting only | `./mvnw spotless:check` |
+| Differential test with more workloads | `./mvnw verify -pl tinybase-it -am -Dtinybase.diff.iterations=500` |
+| Replay one failing differential workload | `./mvnw verify -pl tinybase-it -am -Dtinybase.diff.seed=<seed> -Dtinybase.diff.iterations=1` |
 | Rewrite parser golden files (then review the diff) | `./mvnw test -pl tinybase-sql -am -Dgolden.update=true` |
 | Coverage report | `./mvnw verify`, then open `<module>/target/site/jacoco/index.html` |
 
@@ -83,6 +85,24 @@ SQL text --Lexer--> tokens --Parser--> AST (ast) --Binder + Catalog--> BoundStat
 - **`SqlFormatter`** prints any statement as canonical, fully parenthesized SQL; it backs the golden tests and default output column names.
 
 The acceptance tests are golden files (`tinybase-sql/src/test/resources/golden/parser`), a table of exact parser and binder error messages, a round-trip check (parse, print, parse, print gives the same text) and a fuzz test with random text, random token sequences, mutated valid statements and every prefix of a script.
+
+### Execution
+`dev.tinybase.sql.exec.Engine` runs SQL against a database file. Until the embedded API arrives in M7 it is the entry point:
+
+```java
+try (Engine db = Engine.open(Path.of("shop.tbdb"))) {
+  db.execute("CREATE TABLE item (id INT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE)");
+  db.execute("INSERT INTO item VALUES (1, 'pen', 1.5), (2, 'ink', 7.25)");
+  Result r = db.execute("SELECT name FROM item WHERE price > ? ORDER BY name", 2.0);
+}
+```
+
+- **Storage of tables.** A table is a B+tree keyed by its primary key (or a hidden row id). Keys are encoded so that byte order equals SQL order (`KeyCodec`); a row is a null bitmap, fixed-width fields, then text offsets and data (`RowCodec`). A secondary index is a second tree whose keys are the indexed columns followed by the row key; UNIQUE constraints are hidden unique indexes.
+- **Catalog.** One more B+tree, rooted at the catalog page id in the file header, holds every table and index definition with the root page of its tree. Reopening the file reads it back.
+- **Queries.** The binder's output becomes a tree of Volcano operators (`open/next/close`): `Scan`, `NestedLoopJoin` (inner and left), `Filter`, `HashAggregate` (COUNT, SUM, AVG, MIN, MAX, DISTINCT), `Project`, `Distinct`, `Sort` and `Limit`. `ORDER BY` spills sorted runs to temporary files when its memory budget is exceeded and merges them.
+- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing. Transactions, durability and crash recovery arrive with the WAL in M5, and index use and `EXPLAIN` in M6; until then data is written on `close()` or `flush()`.
+
+The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schemas, rows and statements (joins, grouping, DISTINCT, LIMIT/OFFSET, NULLs, constraint violations, UPDATE and DELETE), runs each on TinyBase and on SQLite, and requires identical rows, affected counts and success or failure; it also compares the tables after reopening the file. The default run is 60 workloads, and 400 workloads (about 33,000 queries) agreed with SQLite when this milestone was finished.
 
 ## Design decisions
 Logged in [docs/DECISIONS.md](docs/DECISIONS.md).
