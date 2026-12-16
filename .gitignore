@@ -1,0 +1,8 @@
+target/
+.idea/
+*.iml
+.vscode/
+*.tbdb
+*.tbdb-wal
+.DS_Store
+.jqwik-database
