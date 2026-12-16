@@ -57,7 +57,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** property tests: random operation sequences checked against `TreeMap`; tree invariants checked after every operation.
 
 ### M3: SQL front end
-- [ ] Lexer, recursive-descent parser with good error messages (line:col, expected token), AST, binder with catalog.
+- [x] Lexer, recursive-descent parser with good error messages (line:col, expected token), AST, binder with catalog.
 **Accept:** parser golden tests; error messages tested.
 
 ### M4: Execution

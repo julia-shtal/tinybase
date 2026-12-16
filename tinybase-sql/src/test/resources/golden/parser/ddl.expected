@@ -1,0 +1,9 @@
+CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL, score double, ok bool UNIQUE)
+CREATE TABLE IF NOT EXISTS t2 (a integer, b integer, PRIMARY KEY (a, b), UNIQUE (b))
+CREATE TABLE "order" ("select" text PRIMARY KEY NOT NULL UNIQUE)
+CREATE INDEX idx ON t (name)
+CREATE UNIQUE INDEX IF NOT EXISTS idx2 ON t (name, score)
+DROP TABLE t
+DROP TABLE IF EXISTS t
+DROP INDEX idx
+DROP INDEX IF EXISTS idx
