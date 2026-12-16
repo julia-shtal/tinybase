@@ -145,6 +145,51 @@ public final class BTree {
     return range(null, null);
   }
 
+  /** The largest key in the tree, or empty if the tree has no entries. */
+  public Optional<byte[]> lastKey() {
+    int pageId = rootPageId;
+    while (true) {
+      try (PinnedPage page = pool.fetch(pageId)) {
+        Node node = new Node(page.buffer());
+        if (node.isLeaf()) {
+          return node.count() == 0 ? Optional.empty() : Optional.of(node.key(node.count() - 1));
+        }
+        pageId = node.child(node.count());
+      }
+    }
+  }
+
+  /**
+   * Returns every page of the tree, including its root and overflow chains, to the free list. The
+   * tree must not be used afterwards.
+   */
+  public void destroy() {
+    modCount++;
+    release(rootPageId);
+  }
+
+  private void release(int pageId) {
+    List<Integer> children = new ArrayList<>();
+    try (PinnedPage page = pool.fetch(pageId)) {
+      Node node = new Node(page.buffer());
+      if (node.isLeaf()) {
+        for (int i = 0; i < node.count(); i++) {
+          if (node.isOverflow(i)) {
+            Overflow.free(pool, node.overflowHead(i));
+          }
+        }
+      } else {
+        for (int i = 0; i <= node.count(); i++) {
+          children.add(node.child(i));
+        }
+      }
+    }
+    for (int child : children) {
+      release(child);
+    }
+    pool.free(pageId);
+  }
+
   // ---- package-private access for the cursor ----
 
   long modCount() {

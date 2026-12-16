@@ -36,3 +36,18 @@ flowchart TB
 ```
 
 Solid arrows are child pointers; dotted arrows are the next-leaf chain used by range scans. A leaf cell whose value is longer than 768 bytes points to a chain of overflow pages. Page layout, limits and rebalancing rules are in `docs/DECISIONS.md`.
+
+## Execution
+```mermaid
+flowchart TB
+  Engine --> Parser --> Binder --> SelectPlanner
+  Binder --> Dml[Dml: insert, update, delete]
+  SelectPlanner --> Ops["Scan / NestedLoopJoin / Filter / HashAggregate / Project / Distinct / Sort / Limit"]
+  Ops --> Table[TableInfo: clustered tree + index trees]
+  Dml --> Table
+  Dml --> Undo
+  Engine --> Catalog[PersistentCatalog: tree at the header's catalog root]
+  Catalog --> Table
+```
+
+`TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. The planner has one fixed plan shape until M6.

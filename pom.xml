@@ -27,6 +27,7 @@
 
     <junit.version>5.11.4</junit.version>
     <assertj.version>3.27.3</assertj.version>
+    <sqlite-jdbc.version>3.47.1.0</sqlite-jdbc.version>
     <jqwik.version>1.9.2</jqwik.version>
 
     <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
@@ -71,6 +72,11 @@
         <groupId>net.jqwik</groupId>
         <artifactId>jqwik</artifactId>
         <version>${jqwik.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.xerial</groupId>
+        <artifactId>sqlite-jdbc</artifactId>
+        <version>${sqlite-jdbc.version}</version>
       </dependency>
     </dependencies>
   </dependencyManagement>
