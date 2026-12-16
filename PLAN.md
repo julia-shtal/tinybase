@@ -46,7 +46,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 ## Milestones
 
 ### M0: Scaffolding
-- [ ] Modules, CI, Spotless, JaCoCo, jqwik.
+- [x] Modules, CI, Spotless, JaCoCo, jqwik.
 
 ### M1: Pager and buffer pool
 - [ ] File header, page allocation, free list, CRC; buffer pool with pin/unpin and clock eviction.
