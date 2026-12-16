@@ -149,10 +149,14 @@ public final class Engine implements AutoCloseable {
         return;
       }
       closed = true;
-      if (pool.inTransaction()) {
-        pool.rollback();
+      if (explicitTransaction) {
+        explicitTransaction = false;
+        try {
+          abort();
+        } finally {
+          lock.writeLock().unlock();
+        }
       }
-      explicitTransaction = false;
       try {
         pool.checkpoint();
       } finally {
@@ -160,9 +164,7 @@ public final class Engine implements AutoCloseable {
         pager.close();
       }
     } finally {
-      for (int holds = lock.getWriteHoldCount(); holds > 0; holds--) {
-        lock.writeLock().unlock();
-      }
+      lock.writeLock().unlock();
     }
   }
 

@@ -95,13 +95,15 @@ public final class Wal implements AutoCloseable {
       FileChannel channel =
           FileChannel.open(
               path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-      Wal wal = new Wal(channel, sync, 0, HEADER_SIZE);
-      if (channel.size() >= HEADER_SIZE) {
+      boolean existing = channel.size() >= HEADER_SIZE;
+      long base = 0;
+      if (existing) {
         ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
         channel.read(header, 0);
-        wal.baseLsn = header.getLong(MAGIC.length);
-        wal.size = channel.size();
-      } else {
+        base = header.getLong(MAGIC.length);
+      }
+      Wal wal = new Wal(channel, sync, base, existing ? channel.size() : HEADER_SIZE);
+      if (!existing) {
         wal.writeHeader();
       }
       return wal;
@@ -171,7 +173,7 @@ public final class Wal implements AutoCloseable {
     }
   }
 
-  private void writeHeader() throws IOException {
+  private synchronized void writeHeader() throws IOException {
     ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
     header.put(MAGIC).putLong(baseLsn).flip();
     channel.write(header, 0);
