@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A buffer pool shares page buffers and its pager by design; see docs/DECISIONS.md. -->
+<FindBugsFilter>
+  <Match>
+    <Class name="dev.tinybase.storage.BufferPool"/>
+    <Bug pattern="EI_EXPOSE_REP2"/>
+  </Match>
+  <Match>
+    <Class name="dev.tinybase.storage.PinnedPage"/>
+    <Bug pattern="EI_EXPOSE_REP"/>
+  </Match>
+</FindBugsFilter>
