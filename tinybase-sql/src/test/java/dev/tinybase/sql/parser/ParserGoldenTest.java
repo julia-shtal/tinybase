@@ -38,7 +38,7 @@ class ParserGoldenTest {
   }
 
   private static void check(Path script) throws IOException {
-    String sql = Files.readString(script, StandardCharsets.UTF_8);
+    String sql = Files.readString(script, StandardCharsets.UTF_8).replace("\r\n", "\n");
     List<Statement> statements = Parser.parseScript(sql);
     String actual =
         statements.stream().map(SqlFormatter::format).collect(Collectors.joining("\n")) + "\n";
