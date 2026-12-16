@@ -35,6 +35,7 @@ public final class Engine implements AutoCloseable {
   private final PersistentCatalog catalog;
   private final Options options;
   private final Path tempDir;
+  private boolean closed;
 
   private Engine(Pager pager, BufferPool pool, PersistentCatalog catalog, Options options) {
     this.pager = pager;
@@ -84,6 +85,10 @@ public final class Engine implements AutoCloseable {
 
   @Override
   public synchronized void close() {
+    if (closed) {
+      return;
+    }
+    closed = true;
     try {
       flush();
     } finally {

@@ -90,7 +90,7 @@ final class ExprCompiler {
             if (v instanceof Long l) {
               return negate(l);
             }
-            return -(Double) v;
+            return Values.noNegativeZero(-(Double) v);
           };
     };
   }
@@ -168,10 +168,10 @@ final class ExprCompiler {
     double x = ((Number) a).doubleValue();
     double y = ((Number) b).doubleValue();
     return switch (op) {
-      case ADD -> x + y;
-      case SUB -> x - y;
-      case MUL -> x * y;
-      case DIV -> y == 0 ? null : (Object) (x / y);
+      case ADD -> x + y + 0.0;
+      case SUB -> x - y + 0.0;
+      case MUL -> x * y + 0.0;
+      case DIV -> y == 0 ? null : (Object) (x / y + 0.0);
       case MOD -> {
         long divisor = (long) y;
         yield divisor == 0 ? null : (Object) (double) ((long) x % divisor);

@@ -17,7 +17,9 @@ final class Values {
       return Long.compare(x, y);
     }
     if (a instanceof Number x && b instanceof Number y) {
-      return Double.compare(x.doubleValue(), y.doubleValue());
+      double left = x.doubleValue();
+      double right = y.doubleValue();
+      return left < right ? -1 : left > right ? 1 : 0;
     }
     if (a instanceof String x && b instanceof String y) {
       return compareText(x, y);
@@ -61,13 +63,18 @@ final class Values {
     return switch (type) {
       case INT -> normal instanceof Long ? normal : mismatch(value, type);
       case DOUBLE ->
-          normal instanceof Double
-              ? normal
+          normal instanceof Double d
+              ? (Object) noNegativeZero(d)
               : normal instanceof Long l ? (Object) (double) l : mismatch(value, type);
       case TEXT -> normal instanceof String ? normal : mismatch(value, type);
       case BOOL -> normal instanceof Boolean ? normal : mismatch(value, type);
       case UNKNOWN -> normal;
     };
+  }
+
+  /** Turns -0.0 into 0.0 so that equal numbers also hash and encode alike. */
+  static double noNegativeZero(double value) {
+    return value + 0.0;
   }
 
   /** Maps the boxed types a caller may pass to the four runtime types. */
