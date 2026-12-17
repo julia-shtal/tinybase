@@ -4,6 +4,8 @@ import dev.tinybase.sql.ast.Statement;
 import dev.tinybase.sql.bind.Binder;
 import dev.tinybase.sql.bind.BoundExpr;
 import dev.tinybase.sql.bind.BoundStatement;
+import dev.tinybase.sql.catalog.IndexSchema;
+import dev.tinybase.sql.catalog.TableSchema;
 import dev.tinybase.sql.parser.Parser;
 import dev.tinybase.storage.BufferPool;
 import dev.tinybase.storage.Pager;
@@ -170,6 +172,28 @@ public final class Engine implements AutoCloseable {
     }
   }
 
+  /** The definitions of all tables, in creation order. */
+  public List<TableSchema> tables() {
+    lock.readLock().lock();
+    try {
+      requireOpen();
+      return catalog.allTables().stream().map(t -> t.schema).toList();
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /** The definitions of the indexes made with CREATE INDEX; UNIQUE constraints are in the table. */
+  public List<IndexSchema> indexes() {
+    lock.readLock().lock();
+    try {
+      requireOpen();
+      return catalog.allIndexes();
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
   /** Checks that every tree is well formed and every index matches its table; for tests. */
   public void verifyIntegrity() {
     lock.readLock().lock();
@@ -182,7 +206,11 @@ public final class Engine implements AutoCloseable {
 
   // ---- statements ----
 
-  private Result execute(Statement statement, Object[] params) {
+  /**
+   * Runs a statement that was parsed earlier, so a prepared statement parses its text only once.
+   * Names are resolved on every call, so the statement sees schema changes made in between.
+   */
+  public Result execute(Statement statement, Object... params) {
     try {
       return switch (statement) {
         case Statement.Transaction t -> transaction(t);

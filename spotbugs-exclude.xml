@@ -9,4 +9,8 @@
     <Class name="dev.tinybase.storage.PinnedPage"/>
     <Bug pattern="EI_EXPOSE_REP"/>
   </Match>
+  <!-- Code that JMH generates for the benchmarks. -->
+  <Match>
+    <Package name="~.*.jmh_generated"/>
+  </Match>
 </FindBugsFilter>

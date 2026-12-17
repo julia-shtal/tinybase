@@ -2,15 +2,61 @@
 
 An embeddable relational database in pure Java 21 with no runtime dependencies: page-based storage engine, B+trees, write-ahead log, transactions, SQL parser, cost-based planner and a CLI.
 
-> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end), 4 (execution) 5 (transactions and WAL) and 6 (planner and EXPLAIN) are done; see [PLAN.md](PLAN.md) for the roadmap.
+> All MVP milestones (0 to 7) are done; the stretch goals in [PLAN.md](PLAN.md) are not started.
+
+```
+$ java -jar tinybase-cli/target/tinybase.jar shop.tbdb
+tinybase> CREATE TABLE item (id INT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE);
+OK
+tinybase> INSERT INTO item VALUES (1, 'pen', 1.5), (2, 'ink', 7.25);
+2 rows affected
+tinybase> SELECT name, price FROM item WHERE price > 2;
+name | price
+-----+------
+ink  |  7.25
+(1 row)
+tinybase> EXPLAIN SELECT * FROM item WHERE id = 2;
+Project id, name, price  (rows=1 cost=4.1)
+  IndexScan item using PRIMARY KEY (id = 2) filter (id = 2)  (rows=1 cost=4.1)
+```
 
 ## Run locally
 Requires JDK 21 or newer.
 
 ```bash
 git clone <repo-url> tinybase && cd tinybase
-./mvnw verify
+./mvnw package -DskipTests
+java -jar tinybase-cli/target/tinybase.jar shop.tbdb
 ```
+
+Type `.help` in the shell for its commands: `.tables`, `.schema [name]`, `.timer on|off`, `.quit`. Statements end with `;` and may span lines; the history is kept in `~/.tinybase_history`. `-c "<sql>"` runs a statement and exits, and standard input that is not a terminal is read as a script (the exit status is 1 if a statement failed):
+
+```bash
+java -jar tinybase-cli/target/tinybase.jar shop.tbdb -c "SELECT COUNT(*) FROM item"
+java -jar tinybase-cli/target/tinybase.jar shop.tbdb < schema.sql
+```
+
+## Use it from Java
+Add the `tinybase-api` module to your build.
+
+```java
+try (Database db = Database.open(Path.of("shop.tbdb"))) {
+  db.execute("CREATE TABLE item (id INT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE)");
+
+  PreparedStatement insert = db.prepare("INSERT INTO item VALUES (?, ?, ?)");
+  db.inTransaction(() -> {            // commits at the end, rolls back if the lambda throws
+    insert.execute(1L, "pen", 1.5);
+    insert.execute(2L, "ink", 7.25);
+  });
+
+  Result r = db.execute("SELECT name FROM item WHERE price > ?", 2.0);
+  for (Object[] row : r.rows()) {
+    System.out.println(row[0]);       // values are Long, Double, String, Boolean or null
+  }
+}
+```
+
+A prepared statement parses its text once; names are resolved on every run, so it sees later schema changes. A `Database` and its prepared statements can be shared between threads: queries run in parallel, writes and transactions one at a time.
 
 ## Commands
 | Task | Command |
@@ -18,6 +64,10 @@ git clone <repo-url> tinybase && cd tinybase
 | Build, test and run all checks | `./mvnw verify` |
 | Unit tests only | `./mvnw test` |
 | Integration tests only | `./mvnw verify -pl tinybase-it -am` |
+| Build the shell and the benchmark jars | `./mvnw package -DskipTests` |
+| Run the shell | `java -jar tinybase-cli/target/tinybase.jar <file>` |
+| Run the JMH benchmarks | `java -jar tinybase-bench/target/benchmarks.jar` (after packaging) |
+| Run the macro benchmark | `java -cp tinybase-bench/target/benchmarks.jar dev.tinybase.bench.Macro [--rows N]` |
 | Format sources | `./mvnw spotless:apply` |
 | Check formatting only | `./mvnw spotless:check` |
 | Crash test with more kills | `./mvnw verify -pl tinybase-it -am -Dtinybase.crash.iterations=300` |
@@ -29,7 +79,18 @@ git clone <repo-url> tinybase && cd tinybase
 `verify` runs compilation with `-Xlint:all -Werror`, tests (JUnit 5, AssertJ, jqwik), Spotless (google-java-format), JaCoCo and SpotBugs.
 
 ## Architecture
-See [docs/architecture.md](docs/architecture.md). Modules:
+```mermaid
+flowchart TB
+  SQL --> Lexer --> Parser --> AST --> Binder["Binder: names, types"] --> Planner["Planner: statistics, cost, access paths, join order"]
+  Planner --> Exec["Volcano operators"]
+  Exec --> Catalog
+  Exec --> BT["B+tree access methods"]
+  BT --> BP["Buffer pool: clock eviction, pin counts"]
+  BP --> Pager["Pager: 4 KiB pages, CRC32C"]
+  BP --> WAL["WAL: redo log, checkpoints"]
+```
+
+More diagrams are in [docs/architecture.md](docs/architecture.md). Modules:
 
 | Module | Purpose |
 |---|---|
@@ -40,7 +101,7 @@ See [docs/architecture.md](docs/architecture.md). Modules:
 | `tinybase-bench` | JMH and macro benchmarks |
 | `tinybase-it` | Differential tests against SQLite, crash harness, fuzzing |
 
-## How it works so far
+## How it works
 The storage layer reads and writes 4 KiB pages of a single file.
 
 ```
@@ -88,7 +149,7 @@ SQL text --Lexer--> tokens --Parser--> AST (ast) --Binder + Catalog--> BoundStat
 The acceptance tests are golden files (`tinybase-sql/src/test/resources/golden/parser`), a table of exact parser and binder error messages, a round-trip check (parse, print, parse, print gives the same text) and a fuzz test with random text, random token sequences, mutated valid statements and every prefix of a script.
 
 ### Execution
-`dev.tinybase.sql.exec.Engine` runs SQL against a database file. Until the embedded API arrives in M7 it is the entry point:
+`dev.tinybase.sql.exec.Engine` runs SQL against a database file. The embedded API (`Database`) is a thin layer over it that adds prepared statements and a transaction helper; the engine can be used directly too:
 
 ```java
 try (Engine db = Engine.open(Path.of("shop.tbdb"))) {
@@ -129,6 +190,41 @@ log file       tinybase.tbdb-wal  header | record* where record = length, crc32c
 - **Recovery.** On open, the committed transactions in the log are replayed into the file in order; a transaction without a complete commit record (a torn tail, or a crash before the commit was logged) is ignored. Replay only sets bytes to their committed values, so it can be interrupted and repeated. The header page and the free list are ordinary pages in the log too, so allocations and the catalog root are recovered with the data.
 
 The acceptance test (`CrashRecoveryTest` in `tinybase-it`) starts a child JVM that commits random transactions (inserts, deletes, transfers, large values, rollbacks), kills it without warning after a random time, reopens the same file and checks that every acknowledged transaction is there, at most one more is, and that all tables equal a model that applied exactly those transactions. It repeats this 100 times on one file, so each round recovers from the previous kill; in 150 rounds with different seeds, 89 kills left log records to replay and the result was always correct. `TransactionTest` covers the storage layer with random B+tree operations, rollbacks and simulated crashes, torn log tails and damaged records.
+
+## Benchmarks
+TinyBase and SQLite (through `sqlite-jdbc` 3.47.1.0, in WAL mode with `synchronous = FULL`, so that both force their log at every commit) run the same schema, data and queries through the same adapter. The macro benchmark checks that both return identical answers before it prints anything. The tables are the output of the commands below on one machine (Intel Core Ultra 5 125H, 32 GB, SSD, Windows 11, JDK 23), a single run each, so treat differences under about 20 % as noise.
+
+**Macro benchmark** (`Macro`): 1,000,000 rows of `item(id, cat, cust, price, name)` with ids in increasing order, 10,000 `customer` rows, and the join groups 20,000 items by customer region.
+
+| Benchmark (1,000,000 rows) | TinyBase | SQLite | TinyBase speed vs SQLite |
+|---|---:|---:|---:|
+| Insert, batches of 5,000 rows per transaction | 380,118 rows/s | 99,908 rows/s | 3.80x |
+| Point lookups by primary key (200,000) | 42,809 ops/s | 36,378 ops/s | 1.18x |
+| Range scans of 100 rows (5,000) | 930,735 rows/s | 901,345 rows/s | 1.03x |
+| Join with GROUP BY over 20,000 item rows (20 runs) | 50.4 ms/run | 13.2 ms/run | 0.26x |
+| Size on disk | 123 MiB | 47 MiB | |
+
+**JMH** (`QueryBenchmark`, 100,000 rows, 3 warm-up and 5 measured iterations of 1 s, one fork), average time per call, lower is better:
+
+| Query | TinyBase | SQLite |
+|---|---:|---:|
+| Point lookup by primary key | 11.8 ± 2.2 µs | 17.6 ± 1.9 µs |
+| Range scan of 100 rows | 62 ± 2 µs | 115 ± 67 µs |
+| Join with GROUP BY over 1,000 rows | 1,771 ± 172 µs | 702 ± 172 µs |
+
+How to read this:
+- TinyBase wins where its work is simple: appending in key order, and single-table lookups on a primary key. SQLite is faster at the join with aggregation (about 2.5 to 4 times). TinyBase runs an index nested-loop join there and has not been profiled for it; hash join is a stretch goal.
+- The insert result is not a general claim that TinyBase writes faster than SQLite. The keys arrive in order, which is the best case for a B+tree, SQLite is driven through JDBC one `setObject` call per value, and TinyBase uses 2.6 times the disk space (not investigated; B+tree pages split at the byte midpoint are not full).
+- The 4 MiB buffer pool of TinyBase and the 2 MiB default cache of SQLite are both much smaller than the data, so lookups mostly read through the operating system's file cache.
+- The macro numbers include JIT warm-up. A smaller run (50,000 rows, 20,000 lookups) showed TinyBase at 0.35 times SQLite's point-lookup speed, so use the JMH table for per-query latency.
+
+To reproduce:
+
+```bash
+./mvnw package -DskipTests
+java -cp tinybase-bench/target/benchmarks.jar dev.tinybase.bench.Macro       # 1M rows
+java -jar tinybase-bench/target/benchmarks.jar                                # JMH
+```
 
 ## Design decisions
 Logged in [docs/DECISIONS.md](docs/DECISIONS.md).

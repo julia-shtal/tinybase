@@ -22,6 +22,23 @@ flowchart LR
 
 Dependencies point from the lower layer to the layer that uses it. `tinybase-storage` has no dependency on any other module, so the page and recovery logic can be tested in isolation.
 
+## API, shell and benchmarks
+```mermaid
+flowchart TB
+  Main["cli.Main: JLine terminal, -c, piped input"] --> Shell["cli.Shell: statements, dot commands"]
+  Shell --> Splitter["SqlSplitter"]
+  Shell --> Printers["ResultPrinter / SchemaPrinter"]
+  Shell --> Database
+  Database["api.Database"] --> Prepared["api.PreparedStatement: parsed AST"]
+  Database --> Engine["sql.exec.Engine"]
+  Prepared --> Engine
+  Macro["bench.Macro, QueryBenchmark (JMH)"] --> Db["bench.Db adapter"]
+  Db --> Database
+  Db --> SQLite[(SQLite via JDBC)]
+```
+
+`Database` adds prepared statements and `inTransaction` to `Engine` and nothing else. `Shell` has no dependency on JLine, only `Main` does. The benchmarks run one `Workload` through the `Db` adapter on both TinyBase and SQLite.
+
 ## B+tree
 ```mermaid
 flowchart TB

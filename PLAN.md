@@ -73,9 +73,9 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** tests asserting plan choice for indexed vs non-indexed predicates; benchmark shows index speed-up.
 
 ### M7: API, CLI, benchmarks, docs
-- [ ] Embedded API with prepared statements; CLI with `.tables`, `.schema`, `.timer`, history.
-- [ ] JMH and macro benchmarks (insert 1M rows, point lookups, range scans, join) with SQLite numbers for context.
-- [ ] README: architecture diagram, page layout figure, recovery explanation, benchmark table.
+- [x] Embedded API with prepared statements; CLI with `.tables`, `.schema`, `.timer`, history.
+- [x] JMH and macro benchmarks (insert 1M rows, point lookups, range scans, join) with SQLite numbers for context.
+- [x] README: architecture diagram, page layout figure, recovery explanation, benchmark table.
 
 ### Stretch
 - S1 MVCC snapshot isolation. S2 JDBC driver. S3 Hash join + histograms. S4 Postgres wire protocol (`psql` can connect).
