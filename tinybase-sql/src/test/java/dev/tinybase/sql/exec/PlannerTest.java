@@ -79,7 +79,110 @@ class PlannerTest {
   void rangesUseTheIndexWhenTheyAreSelectiveAndNotWhenTheyAreNot() {
     assertThat(plan("SELECT * FROM item WHERE id BETWEEN 10 AND 12"))
         .contains("IndexScan item using PRIMARY KEY (id >= 10, id <= 12)");
-    assertThat(plan("SELECT * FROM item WHERE id > 1")).contains("IndexScan");
+    assertThat(plan("SELECT * FROM item WHERE id > 1990")).contains("IndexScan");
+    // The histogram knows that this range holds nearly every row, so reading the table is cheaper.
+    assertThat(plan("SELECT * FROM item WHERE id > 1")).contains("SeqScan item filter (id > 1)");
+  }
+
+  /** 3000 rows whose column v is 0 to 99 for 95 % of them and above a million for the rest. */
+  private void createSkewedTable(Engine target) {
+    target.execute("CREATE TABLE skew (id INT PRIMARY KEY, v INT)");
+    target.execute("CREATE INDEX skew_v ON skew (v)");
+    target.execute("BEGIN");
+    for (int i = 1; i <= 3000; i++) {
+      target.execute("INSERT INTO skew VALUES (?, ?)", i, i % 20 == 0 ? 1_000_000 + i : i % 100);
+    }
+    target.execute("COMMIT");
+  }
+
+  @Test
+  void histogramsLetSkewedDataChooseTheRightAccessPath() {
+    createSkewedTable(engine);
+    // Without statistics every range is guessed to hold a third of the rows, which is too many
+    // for the index to pay off.
+    assertThat(plan("SELECT * FROM skew WHERE v > 1000")).contains("SeqScan skew");
+
+    engine.execute("ANALYZE skew");
+
+    // About 150 rows match; the estimate is only as fine as one of the 32 buckets (94 rows).
+    assertThat(plan("SELECT * FROM skew WHERE v > 1000"))
+        .contains("IndexScan skew using skew_v (v > 1000)")
+        .containsPattern("rows=1[0-9][0-9] ");
+    assertThat(plan("SELECT * FROM skew WHERE v < 100")).contains("SeqScan skew filter (v < 100)");
+    assertThat(plan("SELECT * FROM skew WHERE v BETWEEN 2000000 AND 3000000"))
+        .contains("IndexScan skew using skew_v (v >= 2000000, v <= 3000000)");
+    assertThat(plan("SELECT * FROM skew WHERE 1000 < v")).contains("IndexScan skew using skew_v");
+  }
+
+  @Test
+  void histogramsAlsoImproveTheEstimatedRowsOfScans() {
+    createSkewedTable(engine);
+    engine.execute("ANALYZE skew");
+
+    assertThat(plan("SELECT * FROM skew WHERE v + 0 > 1000")).contains("rows=1000");
+    assertThat(plan("SELECT * FROM skew WHERE v NOT BETWEEN 0 AND 99"))
+        .containsPattern("rows=1[0-9][0-9] ");
+  }
+
+  @Test
+  void histogramsSurviveReopeningTheDatabase() {
+    Path file = dir.resolve("skew.tbdb");
+    try (Engine first = Engine.open(file)) {
+      createSkewedTable(first);
+      first.execute("ANALYZE");
+    }
+    try (Engine second = Engine.open(file)) {
+      String plan =
+          String.join(
+              "\n",
+              second.execute("EXPLAIN SELECT * FROM skew WHERE v > 1000").rows().stream()
+                  .map(r -> (String) r[0])
+                  .toList());
+
+      assertThat(plan)
+          .contains("IndexScan skew using skew_v (v > 1000)")
+          .containsPattern("rows=1[0-9][0-9] ");
+    }
+  }
+
+  @Test
+  void rangesOnTextAndDoubleColumnsUseHistogramsToo() {
+    engine.execute("CREATE TABLE word (id INT PRIMARY KEY, w TEXT, x DOUBLE)");
+    engine.execute("CREATE INDEX word_w ON word (w)");
+    engine.execute("CREATE INDEX word_x ON word (x)");
+    engine.execute("BEGIN");
+    for (int i = 1; i <= 2000; i++) {
+      engine.execute(
+          "INSERT INTO word VALUES (?, ?, ?)",
+          i,
+          i <= 1900 ? "a" + i : "z" + i,
+          i <= 1900 ? 1.5 : i);
+    }
+    engine.execute("COMMIT");
+    engine.execute("ANALYZE word");
+
+    assertThat(plan("SELECT * FROM word WHERE w >= 'z'")).contains("IndexScan word using word_w");
+    assertThat(plan("SELECT * FROM word WHERE w < 'z'")).contains("SeqScan word");
+    assertThat(plan("SELECT * FROM word WHERE x > 1900.5")).contains("IndexScan word using word_x");
+    assertThat(plan("SELECT * FROM word WHERE x > 1")).contains("SeqScan word");
+  }
+
+  @Test
+  void rangeAnswersDoNotDependOnWhichPathHistogramsChoose() {
+    createSkewedTable(engine);
+    String[] conditions = {
+      "v > 1000", "v >= 99", "v < 100", "v <= 0", "v BETWEEN 10 AND 20", "v > 5000000", "v < -5"
+    };
+    List<List<List<Object>>> before = new java.util.ArrayList<>();
+    for (String condition : conditions) {
+      before.add(rows("SELECT id FROM skew WHERE " + condition + " ORDER BY id"));
+    }
+    engine.execute("ANALYZE skew");
+    for (int i = 0; i < conditions.length; i++) {
+      assertThat(rows("SELECT id FROM skew WHERE " + conditions[i] + " ORDER BY id"))
+          .as(conditions[i])
+          .isEqualTo(before.get(i));
+    }
   }
 
   @Test

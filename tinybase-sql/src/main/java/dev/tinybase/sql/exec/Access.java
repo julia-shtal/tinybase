@@ -361,7 +361,7 @@ final class Access {
     }
   }
 
-  private static BinaryOp flip(BinaryOp op) {
+  static BinaryOp flip(BinaryOp op) {
     return switch (op) {
       case LT -> BinaryOp.GT;
       case LE -> BinaryOp.GE;
@@ -429,7 +429,7 @@ final class Access {
       matched = Math.min(matched, 1);
     }
     if (rangeColumn >= 0) {
-      matched *= Estimator.range((low != null ? 1 : 0) + (high != null ? 1 : 0));
+      matched *= rangeShare(estimator, source, rangeColumn, low, high);
     }
     matched = Math.max(matched, 0.01);
     double cost = DESCENT + matched * (index == null ? ROW : ROW + FETCH);
@@ -447,5 +447,30 @@ final class Access {
             high != null && high.inclusive(),
             matched,
             cost));
+  }
+
+  /**
+   * The share of the rows that a range on {@code column} selects: from the histogram when the
+   * limits are literals, otherwise the default guess for one or two limits.
+   */
+  private static double rangeShare(
+      Estimator estimator, int source, int column, Limit low, Limit high) {
+    boolean literals =
+        (low == null || low.value() instanceof BoundExpr.Literal)
+            && (high == null || high.value() instanceof BoundExpr.Literal);
+    if (literals) {
+      double share =
+          estimator.rangeFraction(
+              source,
+              column,
+              low == null ? null : ((BoundExpr.Literal) low.value()).value(),
+              low != null && low.inclusive(),
+              high == null ? null : ((BoundExpr.Literal) high.value()).value(),
+              high != null && high.inclusive());
+      if (share >= 0) {
+        return share;
+      }
+    }
+    return Estimator.range((low != null ? 1 : 0) + (high != null ? 1 : 0));
   }
 }
