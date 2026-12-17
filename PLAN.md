@@ -69,7 +69,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 **Accept:** crash test harness: child JVM runs random transactions, is killed with `kill -9` at random moments (100+ iterations); after restart all committed transactions are present and no uncommitted ones are.
 
 ### M6: Planner and EXPLAIN
-- [ ] Statistics, cost model, index selection, join ordering, `EXPLAIN`.
+- [x] Statistics, cost model, index selection, join ordering, `EXPLAIN`.
 **Accept:** tests asserting plan choice for indexed vs non-indexed predicates; benchmark shows index speed-up.
 
 ### M7: API, CLI, benchmarks, docs

@@ -2,7 +2,7 @@
 
 An embeddable relational database in pure Java 21 with no runtime dependencies: page-based storage engine, B+trees, write-ahead log, transactions, SQL parser, cost-based planner and a CLI.
 
-> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end), 4 (execution) and 5 (transactions and WAL) are done; see [PLAN.md](PLAN.md) for the roadmap.
+> Work in progress. Milestones 0 (scaffolding), 1 (pager and buffer pool), 2 (B+tree), 3 (SQL front end), 4 (execution) 5 (transactions and WAL) and 6 (planner and EXPLAIN) are done; see [PLAN.md](PLAN.md) for the roadmap.
 
 ## Run locally
 Requires JDK 21 or newer.
@@ -101,9 +101,19 @@ try (Engine db = Engine.open(Path.of("shop.tbdb"))) {
 - **Storage of tables.** A table is a B+tree keyed by its primary key (or a hidden row id). Keys are encoded so that byte order equals SQL order (`KeyCodec`); a row is a null bitmap, fixed-width fields, then text offsets and data (`RowCodec`). A secondary index is a second tree whose keys are the indexed columns followed by the row key; UNIQUE constraints are hidden unique indexes.
 - **Catalog.** One more B+tree, rooted at the catalog page id in the file header, holds every table and index definition with the root page of its tree. Reopening the file reads it back.
 - **Queries.** The binder's output becomes a tree of Volcano operators (`open/next/close`): `Scan`, `NestedLoopJoin` (inner and left), `Filter`, `HashAggregate` (COUNT, SUM, AVG, MIN, MAX, DISTINCT), `Project`, `Distinct`, `Sort` and `Limit`. `ORDER BY` spills sorted runs to temporary files when its memory budget is exceeded and merges them.
-- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing even inside a transaction. Index use and `EXPLAIN` arrive in M6.
+- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing even inside a transaction. Row search uses indexes too (see Planner and EXPLAIN).
 
 The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schemas, rows and statements (joins, grouping, DISTINCT, LIMIT/OFFSET, NULLs, constraint violations, UPDATE and DELETE), runs each on TinyBase and on SQLite, and requires identical rows, affected counts and success or failure; it also compares the tables after reopening the file. The default run is 60 workloads, and 400 workloads (about 33,000 queries) agreed with SQLite when this milestone was finished.
+
+### Planner and EXPLAIN
+`Planner` chooses an access path per table and a join order. `EXPLAIN <statement>` returns the chosen plan as text, one line per row, for example `IndexScan item using item_cat_price (cat = 3, price > 100)`.
+
+- **Access paths** (`Access`): a full scan (`SeqScan`) or a range of the primary key tree or of a secondary index (`IndexScan`). Equalities on a leading prefix of the index columns plus one range on the next column become the scan bounds. The whole `WHERE` is applied again above every index scan, so bounds only have to select a superset of the answer. `OR` and expressions such as `id + 0 = 1` use a full scan.
+- **Cost model**: 3 per tree descent, 1 per row read, and 3 more per row fetched through a secondary index. The cheapest path wins.
+- **Statistics**: `ANALYZE [table]` counts rows, distinct values and NULLs per column and stores them in the catalog tree, so they survive a restart. Without it the planner assumes 1000 rows and `rows / 10` distinct values. Statistics are not refreshed automatically; run `ANALYZE` after bulk changes.
+- **Joins**: for up to four tables joined only with inner joins, dynamic programming over left-deep orders picks the cheapest, using an index on the inner table (index nested-loop join) when one fits. Other queries join in the written order.
+
+The acceptance tests are `PlannerTest` (plan choice for indexed and non-indexed predicates, joins, `ANALYZE`), the differential test against SQLite, which now exercises index scans, and `IndexSpeedupTest`, where point lookups and ranges ran 24 to 50 times faster with an index (the test requires 10 times).
 
 ### Transactions and recovery
 Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: queries run in parallel, a writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive, so readers never see uncommitted rows.
