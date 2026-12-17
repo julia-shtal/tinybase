@@ -2,9 +2,12 @@ package dev.tinybase.sql.exec;
 
 import dev.tinybase.sql.ast.Statement.JoinKind;
 import dev.tinybase.sql.exec.ExprCompiler.Eval;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** The simple operators: scan, filter, project, distinct, limit and nested-loop join. */
@@ -342,6 +345,111 @@ final class Operators {
       Object[] out = Arrays.copyOf(a, a.length + b.length);
       System.arraycopy(b, 0, out, a.length, b.length);
       return out;
+    }
+  }
+
+  /**
+   * Joins by hashing the right input once and probing the table with the key of every left row.
+   * Rows whose key contains NULL never match, as with {@code =}. The whole right input is held in
+   * memory.
+   */
+  static final class HashJoin implements Operator {
+    private final Operator left;
+    private final Operator right;
+    private final JoinKind kind;
+    private final List<Eval> leftKeys;
+    private final List<Eval> rightKeys;
+    private final Eval residual;
+    private final int rightWidth;
+    private Map<List<Object>, List<Object[]>> table;
+    private Object[] current;
+    private List<Object[]> candidates = List.of();
+    private int position;
+    private boolean matched;
+
+    HashJoin(
+        Operator left,
+        Operator right,
+        JoinKind kind,
+        List<Eval> leftKeys,
+        List<Eval> rightKeys,
+        Eval residual,
+        int rightWidth) {
+      this.left = left;
+      this.right = right;
+      this.kind = kind;
+      this.leftKeys = leftKeys;
+      this.rightKeys = rightKeys;
+      this.residual = residual;
+      this.rightWidth = rightWidth;
+    }
+
+    @Override
+    public void open() {
+      table = new HashMap<>();
+      right.open();
+      try {
+        Object[] row;
+        while ((row = right.next()) != null) {
+          List<Object> key = key(rightKeys, row);
+          if (key != null) {
+            table.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+          }
+        }
+      } finally {
+        right.close();
+      }
+      left.open();
+      current = null;
+    }
+
+    @Override
+    public Object[] next() {
+      while (true) {
+        if (current == null) {
+          current = left.next();
+          if (current == null) {
+            return null;
+          }
+          matched = false;
+          position = 0;
+          List<Object> key = key(leftKeys, current);
+          candidates = key == null ? List.of() : table.getOrDefault(key, List.of());
+        }
+        while (position < candidates.size()) {
+          Object[] joined = NestedLoopJoin.concat(current, candidates.get(position++));
+          if (residual == null || Boolean.TRUE.equals(residual.eval(joined))) {
+            matched = true;
+            return joined;
+          }
+        }
+        Object[] unmatched = current;
+        current = null;
+        candidates = List.of();
+        if (kind == JoinKind.LEFT && !matched) {
+          return NestedLoopJoin.concat(unmatched, new Object[rightWidth]);
+        }
+      }
+    }
+
+    @Override
+    public void close() {
+      current = null;
+      candidates = List.of();
+      table = null;
+      left.close();
+    }
+
+    /** The values of the key expressions for a row, or null if one of them is NULL. */
+    private static List<Object> key(List<Eval> keys, Object[] row) {
+      Object[] values = new Object[keys.size()];
+      for (int i = 0; i < values.length; i++) {
+        values[i] = keys.get(i).eval(row);
+        if (values[i] == null) {
+          return null;
+        }
+      }
+      return Arrays.asList(values);
     }
   }
 }

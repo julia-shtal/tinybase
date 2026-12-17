@@ -115,6 +115,24 @@ class PlannerTest {
   }
 
   @Test
+  void parameterValuesAreUsedLikeLiteralsForRangeEstimates() {
+    createSkewedTable(engine);
+    engine.execute("ANALYZE skew");
+
+    assertThat(plan("SELECT * FROM skew WHERE v > ?", 1000))
+        .contains("IndexScan skew using skew_v (v > ?1)")
+        .containsPattern("rows=1[0-9][0-9] ");
+    assertThat(plan("SELECT * FROM skew WHERE v > ?", 5)).contains("SeqScan skew filter (v > ?1)");
+    assertThat(plan("SELECT * FROM skew WHERE v BETWEEN ? AND ?", 2_000_000, 3_000_000))
+        .contains("IndexScan skew using skew_v");
+    assertThat(plan("SELECT * FROM skew WHERE ? < v", 1000)).contains("IndexScan skew");
+    // Without a value, or with one that cannot be compared, the planner falls back to its guess.
+    assertThat(plan("SELECT * FROM skew WHERE v > ?")).contains("SeqScan skew");
+    assertThat(plan("SELECT * FROM skew WHERE v > ?", "text")).contains("SeqScan skew");
+    assertThat(plan("SELECT * FROM skew WHERE v > ?", (Object) null)).contains("SeqScan skew");
+  }
+
+  @Test
   void histogramsAlsoImproveTheEstimatedRowsOfScans() {
     createSkewedTable(engine);
     engine.execute("ANALYZE skew");

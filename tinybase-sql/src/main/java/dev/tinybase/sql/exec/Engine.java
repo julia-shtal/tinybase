@@ -358,13 +358,13 @@ public final class Engine implements AutoCloseable {
       }
       case BoundStatement.Transaction s ->
           throw new IllegalStateException("transaction statements are handled before binding");
-      case BoundStatement.Explain s -> explain(s.statement());
+      case BoundStatement.Explain s -> explain(s.statement(), params);
       case BoundStatement.Analyze s -> analyze(s);
     };
   }
 
   private Result select(BoundStatement.Select select, Object[] params) {
-    Planner.Plan plan = new Planner(catalog).plan(select);
+    Planner.Plan plan = new Planner(catalog, params).plan(select);
     Operator root = plan.root().build(new PlanNode.Env(params, options.sortMemoryBytes(), tempDir));
     List<Object[]> rows = new ArrayList<>();
     root.open();
@@ -391,12 +391,14 @@ public final class Engine implements AutoCloseable {
   }
 
   /** The plan of a statement as one text line per row, with estimated rows and cost. */
-  private Result explain(BoundStatement statement) {
+  private Result explain(BoundStatement statement, Object[] params) {
     List<String> lines =
         switch (statement) {
-          case BoundStatement.Select s -> new Planner(catalog).plan(s).root().describe();
-          case BoundStatement.Update s -> modification("Update", s.table().name(), s.where());
-          case BoundStatement.Delete s -> modification("Delete", s.table().name(), s.where());
+          case BoundStatement.Select s -> new Planner(catalog, params).plan(s).root().describe();
+          case BoundStatement.Update s ->
+              modification("Update", s.table().name(), s.where(), params);
+          case BoundStatement.Delete s ->
+              modification("Delete", s.table().name(), s.where(), params);
           case BoundStatement.Insert s ->
               List.of("Insert into " + s.table().name() + " (" + s.rows().size() + " rows)");
           default -> List.of(statement.getClass().getSimpleName());
@@ -405,8 +407,8 @@ public final class Engine implements AutoCloseable {
     return Result.ofRows(List.of("plan"), rows);
   }
 
-  private List<String> modification(String verb, String table, BoundExpr where) {
-    Access access = Planner.accessFor(catalog.tableInfo(table), where);
+  private List<String> modification(String verb, String table, BoundExpr where, Object[] params) {
+    Access access = Planner.accessFor(catalog.tableInfo(table), where, params);
     String filter = where == null ? "" : " filter " + Exprs.text(where, List.of(table));
     return List.of(
         verb + " " + table,

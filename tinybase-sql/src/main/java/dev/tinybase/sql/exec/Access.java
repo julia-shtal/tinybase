@@ -451,21 +451,24 @@ final class Access {
 
   /**
    * The share of the rows that a range on {@code column} selects: from the histogram when the
-   * limits are literals, otherwise the default guess for one or two limits.
+   * limits are literals or parameters with values, otherwise the default guess for one or two
+   * limits.
    */
   private static double rangeShare(
       Estimator estimator, int source, int column, Limit low, Limit high) {
-    boolean literals =
-        (low == null || low.value() instanceof BoundExpr.Literal)
-            && (high == null || high.value() instanceof BoundExpr.Literal);
-    if (literals) {
+    Object lowValue = low == null ? null : estimator.constant(low.value());
+    Object highValue = high == null ? null : estimator.constant(high.value());
+    boolean known =
+        (low == null || lowValue != Estimator.UNKNOWN && lowValue != null)
+            && (high == null || highValue != Estimator.UNKNOWN && highValue != null);
+    if (known) {
       double share =
           estimator.rangeFraction(
               source,
               column,
-              low == null ? null : ((BoundExpr.Literal) low.value()).value(),
+              lowValue,
               low != null && low.inclusive(),
-              high == null ? null : ((BoundExpr.Literal) high.value()).value(),
+              highValue,
               high != null && high.inclusive());
       if (share >= 0) {
         return share;

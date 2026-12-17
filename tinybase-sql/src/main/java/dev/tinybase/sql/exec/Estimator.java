@@ -19,13 +19,36 @@ final class Estimator {
   private static final double OTHER = 1.0 / 3;
   private static final double DEFAULT_NULLS = 0.05;
 
+  /** The value of an expression that is not a constant or a parameter with a value. */
+  static final Object UNKNOWN = new Object();
+
   private final List<TableInfo> tables;
+  private final Object[] params;
 
   /**
    * @param tables the table of every FROM source, by source index
+   * @param params the values of the statement's parameters, which the estimates may use because the
+   *     plan is made for one execution
    */
-  Estimator(List<TableInfo> tables) {
+  Estimator(List<TableInfo> tables, Object[] params) {
     this.tables = tables;
+    this.params = params;
+  }
+
+  /** The value of a literal or of a parameter that has one (possibly null), else UNKNOWN. */
+  Object constant(BoundExpr expr) {
+    if (expr instanceof BoundExpr.Literal l) {
+      return l.value();
+    }
+    if (expr instanceof BoundExpr.Param p && p.index() < params.length) {
+      Object value = params[p.index()];
+      try {
+        return value == null ? null : Values.normalize(value);
+      } catch (SqlExecutionException e) {
+        return UNKNOWN;
+      }
+    }
+    return UNKNOWN;
   }
 
   double rows(int source) {
@@ -112,22 +135,24 @@ final class Estimator {
     return RANGE;
   }
 
-  /** A column compared with a literal, from the histogram; -1 if it cannot tell. */
+  /** A column compared with a constant, from the histogram; -1 if it cannot tell. */
   private double comparison(BoundExpr.Binary e) {
     BinaryOp op = e.op();
     BoundExpr.Column column;
-    BoundExpr.Literal literal;
-    if (e.left() instanceof BoundExpr.Column c && e.right() instanceof BoundExpr.Literal l) {
+    Object value;
+    if (e.left() instanceof BoundExpr.Column c) {
       column = c;
-      literal = l;
-    } else if (e.right() instanceof BoundExpr.Column c && e.left() instanceof BoundExpr.Literal l) {
+      value = constant(e.right());
+    } else if (e.right() instanceof BoundExpr.Column c) {
       column = c;
-      literal = l;
+      value = constant(e.left());
       op = Access.flip(op);
     } else {
       return -1;
     }
-    Object value = literal.value();
+    if (value == UNKNOWN || value == null) {
+      return -1;
+    }
     boolean inclusive = op == BinaryOp.LE || op == BinaryOp.GE;
     boolean upper = op == BinaryOp.LT || op == BinaryOp.LE;
     return rangeFraction(
@@ -141,10 +166,12 @@ final class Estimator {
 
   private double between(BoundExpr.Between e) {
     double fraction = -1;
-    if (e.value() instanceof BoundExpr.Column c
-        && e.low() instanceof BoundExpr.Literal low
-        && e.high() instanceof BoundExpr.Literal high) {
-      fraction = rangeFraction(c.source(), c.ordinal(), low.value(), true, high.value(), true);
+    if (e.value() instanceof BoundExpr.Column c) {
+      Object low = constant(e.low());
+      Object high = constant(e.high());
+      if (low != UNKNOWN && low != null && high != UNKNOWN && high != null) {
+        fraction = rangeFraction(c.source(), c.ordinal(), low, true, high, true);
+      }
     }
     if (fraction < 0) {
       fraction = BETWEEN;
