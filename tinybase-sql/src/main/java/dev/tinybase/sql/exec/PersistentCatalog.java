@@ -17,10 +17,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The schema of the database, kept in its own B+tree whose root page is recorded in the file
@@ -32,6 +34,7 @@ final class PersistentCatalog implements Catalog {
 
   private static final char TABLE_PREFIX = 'T';
   private static final char INDEX_PREFIX = 'I';
+  private static final char STATS_PREFIX = 'S';
 
   private final BufferPool pool;
   private final BTree tree;
@@ -132,8 +135,64 @@ final class PersistentCatalog implements Catalog {
       index.tree().destroy();
     }
     tables.remove(name);
+    tree.delete(key(STATS_PREFIX, name));
     tree.delete(key(TABLE_PREFIX, name));
     table.tree.destroy();
+  }
+
+  /** Counts rows and distinct values of every column of {@code table} and stores the result. */
+  void analyze(TableInfo table) {
+    int columns = table.types.size();
+    long rows = 0;
+    long[] nulls = new long[columns];
+    List<Set<Object>> seen = new ArrayList<>();
+    for (int i = 0; i < columns; i++) {
+      seen.add(new HashSet<>());
+    }
+    BTreeCursor cursor = table.scan();
+    while (cursor.next()) {
+      Object[] row = table.decode(cursor.value());
+      rows++;
+      for (int i = 0; i < columns; i++) {
+        if (row[i] == null) {
+          nulls[i]++;
+        } else {
+          seen.get(i).add(row[i]);
+        }
+      }
+    }
+    List<Long> distinct = new ArrayList<>();
+    List<Long> nullCounts = new ArrayList<>();
+    for (int i = 0; i < columns; i++) {
+      distinct.add((long) seen.get(i).size());
+      nullCounts.add(nulls[i]);
+    }
+    TableStats stats = new TableStats(rows, distinct, nullCounts);
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (DataOutputStream out = new DataOutputStream(bytes)) {
+      out.writeLong(stats.rows());
+      out.writeInt(columns);
+      for (int i = 0; i < columns; i++) {
+        out.writeLong(stats.distinct().get(i));
+        out.writeLong(stats.nulls().get(i));
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    tree.put(key(STATS_PREFIX, table.schema.name()), bytes.toByteArray());
+    table.stats = stats;
+  }
+
+  private static TableStats readStats(DataInputStream in) throws IOException {
+    long rows = in.readLong();
+    int columns = in.readInt();
+    List<Long> distinct = new ArrayList<>();
+    List<Long> nulls = new ArrayList<>();
+    for (int i = 0; i < columns; i++) {
+      distinct.add(in.readLong());
+      nulls.add(in.readLong());
+    }
+    return new TableStats(rows, distinct, nulls);
   }
 
   private void addIndex(TableInfo table, IndexSchema schema) {
@@ -146,6 +205,7 @@ final class PersistentCatalog implements Catalog {
   private void load() {
     BTreeCursor cursor = tree.scan();
     List<IndexEntry> pending = new ArrayList<>();
+    Map<String, TableStats> statistics = new LinkedHashMap<>();
     while (cursor.next()) {
       byte[] key = cursor.key();
       try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(cursor.value()))) {
@@ -153,6 +213,8 @@ final class PersistentCatalog implements Catalog {
           TableSchema schema = readTable(in);
           int root = in.readInt();
           tables.put(schema.name(), new TableInfo(schema, BTree.open(pool, root)));
+        } else if (key[0] == STATS_PREFIX) {
+          statistics.put(new String(key, 1, key.length - 1, StandardCharsets.UTF_8), readStats(in));
         } else {
           IndexSchema schema = readIndex(in);
           pending.add(new IndexEntry(schema, in.readInt()));
@@ -161,6 +223,7 @@ final class PersistentCatalog implements Catalog {
         throw new UncheckedIOException(e);
       }
     }
+    statistics.forEach((name, stats) -> tables.get(name).stats = stats);
     for (IndexEntry entry : pending) {
       IndexInfo index = new IndexInfo(entry.schema(), BTree.open(pool, entry.root()));
       tables.get(entry.schema().table()).indexes.add(index);

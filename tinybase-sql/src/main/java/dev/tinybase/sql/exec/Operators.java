@@ -2,7 +2,6 @@ package dev.tinybase.sql.exec;
 
 import dev.tinybase.sql.ast.Statement.JoinKind;
 import dev.tinybase.sql.exec.ExprCompiler.Eval;
-import dev.tinybase.storage.btree.BTreeCursor;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -35,28 +34,95 @@ final class Operators {
     public void close() {}
   }
 
-  /** Full scan of a table in primary key order. */
-  static final class Scan implements Operator {
-    private final TableInfo table;
-    private BTreeCursor cursor;
+  /** Reads the rows of an {@link Access}; the value expressions of the access read no columns. */
+  static final class AccessScan implements Operator {
+    private final Access.Prepared access;
+    private Access.RowCursor cursor;
 
-    Scan(TableInfo table) {
-      this.table = table;
+    AccessScan(Access.Prepared access) {
+      this.access = access;
     }
 
     @Override
     public void open() {
-      cursor = table.scan();
+      cursor = access.open(new Object[0]);
     }
 
     @Override
     public Object[] next() {
-      return cursor.next() ? table.decode(cursor.value()) : null;
+      return cursor.next();
     }
 
     @Override
     public void close() {
       cursor = null;
+    }
+  }
+
+  /**
+   * Inner or left join that looks the right table up in an index once per left row. The index
+   * access reads its key values from the left row; {@code residual} is evaluated on the joined row
+   * (null means true).
+   */
+  static final class IndexNestedLoopJoin implements Operator {
+    private final Operator left;
+    private final Access.Prepared inner;
+    private final JoinKind kind;
+    private final Eval residual;
+    private final int rightWidth;
+    private Object[] current;
+    private Access.RowCursor cursor;
+    private boolean matched;
+
+    IndexNestedLoopJoin(
+        Operator left, Access.Prepared inner, JoinKind kind, Eval residual, int rightWidth) {
+      this.left = left;
+      this.inner = inner;
+      this.kind = kind;
+      this.residual = residual;
+      this.rightWidth = rightWidth;
+    }
+
+    @Override
+    public void open() {
+      left.open();
+      current = null;
+    }
+
+    @Override
+    public Object[] next() {
+      while (true) {
+        if (current == null) {
+          current = left.next();
+          if (current == null) {
+            return null;
+          }
+          matched = false;
+          cursor = inner.open(current);
+        }
+        Object[] candidate = cursor.next();
+        if (candidate == null) {
+          Object[] unmatched = current;
+          current = null;
+          cursor = null;
+          if (kind == JoinKind.LEFT && !matched) {
+            return NestedLoopJoin.concat(unmatched, new Object[rightWidth]);
+          }
+          continue;
+        }
+        Object[] joined = NestedLoopJoin.concat(current, candidate);
+        if (residual == null || Boolean.TRUE.equals(residual.eval(joined))) {
+          matched = true;
+          return joined;
+        }
+      }
+    }
+
+    @Override
+    public void close() {
+      current = null;
+      cursor = null;
+      left.close();
     }
   }
 
@@ -256,7 +322,7 @@ final class Operators {
           continue;
         }
         Object[] joined = concat(current, candidate);
-        if (Boolean.TRUE.equals(on.eval(joined))) {
+        if (on == null || Boolean.TRUE.equals(on.eval(joined))) {
           matched = true;
           return joined;
         }
@@ -272,7 +338,7 @@ final class Operators {
       left.close();
     }
 
-    private static Object[] concat(Object[] a, Object[] b) {
+    static Object[] concat(Object[] a, Object[] b) {
       Object[] out = Arrays.copyOf(a, a.length + b.length);
       System.arraycopy(b, 0, out, a.length, b.length);
       return out;

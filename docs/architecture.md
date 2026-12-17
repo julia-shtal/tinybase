@@ -40,9 +40,12 @@ Solid arrows are child pointers; dotted arrows are the next-leaf chain used by r
 ## Execution
 ```mermaid
 flowchart TB
-  Engine --> Parser --> Binder --> SelectPlanner
+  Engine --> Parser --> Binder --> Planner
+  Planner --> Access["Access: PK / index slices"]
+  Planner --> Estimator["Estimator + TableStats"]
+  Planner --> Explain["PlanNode: EXPLAIN text"]
   Binder --> Dml[Dml: insert, update, delete]
-  SelectPlanner --> Ops["Scan / NestedLoopJoin / Filter / HashAggregate / Project / Distinct / Sort / Limit"]
+  Planner --> Ops["Scan / NestedLoopJoin / Filter / HashAggregate / Project / Distinct / Sort / Limit"]
   Ops --> Table[TableInfo: clustered tree + index trees]
   Dml --> Table
   Dml --> Undo
@@ -50,7 +53,7 @@ flowchart TB
   Catalog --> Table
 ```
 
-`TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. The planner has one fixed plan shape until M6.
+`TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. `Planner` builds a `PlanNode` tree from the bound query; the same tree prints as `EXPLAIN` output and becomes the operators. `Access` chooses between a full scan and a primary key or secondary index slice by estimated cost (`Estimator` uses the `TableStats` that `ANALYZE` stores in the catalog tree), and `Dml` uses it to find rows for UPDATE and DELETE.
 
 ## Transactions and recovery
 ```mermaid

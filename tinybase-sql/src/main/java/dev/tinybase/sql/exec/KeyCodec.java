@@ -50,6 +50,42 @@ final class KeyCodec {
     return key;
   }
 
+  /** The encoding of one non-null value. */
+  static byte[] encodeValue(Object value, SqlType type) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    write(out, value, type);
+    return out.toByteArray();
+  }
+
+  /**
+   * Returns the position after the encoded columns of an index entry that start at {@code pos},
+   * where the row key begins.
+   */
+  static int skip(byte[] key, int pos, List<Integer> ordinals, List<SqlType> types) {
+    int at = pos;
+    for (int ordinal : ordinals) {
+      if (key[at++] == NULL_TAG) {
+        continue;
+      }
+      switch (types.get(ordinal)) {
+        case INT, DOUBLE -> at += Long.BYTES;
+        case BOOL -> at += 1;
+        case TEXT -> {
+          while (true) {
+            byte b = key[at++];
+            if (b == 0) {
+              if (key[at++] == 0) {
+                break;
+              }
+            }
+          }
+        }
+        case UNKNOWN -> throw new SqlExecutionException("cannot index a value of unknown type");
+      }
+    }
+    return at;
+  }
+
   /** The key of a row in a table without primary key. */
   static byte[] rowid(long id) {
     return ByteBuffer.allocate(Long.BYTES).putLong(id).array();

@@ -20,6 +20,13 @@ final class ExprCompiler {
     Object eval(Object[] row);
   }
 
+  /** Where the columns and precomputed expressions of a row are; compiled once params are known. */
+  record Layout(int[] sourceOffsets, Map<BoundExpr, Integer> slots) {
+    ExprCompiler compiler(Object[] params) {
+      return new ExprCompiler(sourceOffsets, slots, params);
+    }
+  }
+
   private final int[] sourceOffsets;
   private final Map<BoundExpr, Integer> slots;
   private final Object[] params;
