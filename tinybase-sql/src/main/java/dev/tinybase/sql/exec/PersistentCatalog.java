@@ -89,6 +89,10 @@ final class PersistentCatalog implements Catalog {
     return List.copyOf(tables.values());
   }
 
+  List<IndexSchema> allIndexes() {
+    return indexes.values().stream().map(IndexInfo::schema).toList();
+  }
+
   /** Creates the tree of a table and its constraint indexes, and records them. */
   void createTable(TableSchema schema) {
     TableInfo table = new TableInfo(schema, BTree.create(pool));
