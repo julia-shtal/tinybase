@@ -90,7 +90,7 @@ final class PersistentCatalog implements Catalog {
   }
 
   List<IndexSchema> allIndexes() {
-    return indexes.values().stream().map(IndexInfo::schema).toList();
+    return indexes.values().stream().filter(i -> !i.isConstraint()).map(IndexInfo::schema).toList();
   }
 
   /** Creates the tree of a table and its constraint indexes, and records them. */

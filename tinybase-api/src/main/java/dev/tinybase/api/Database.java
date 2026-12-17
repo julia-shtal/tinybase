@@ -103,7 +103,7 @@ public final class Database implements AutoCloseable {
     return engine.tables();
   }
 
-  /** The definitions of all indexes, including the hidden ones behind UNIQUE constraints. */
+  /** The definitions of the indexes made with CREATE INDEX; UNIQUE constraints are in the table. */
   public List<IndexSchema> indexes() {
     return engine.indexes();
   }

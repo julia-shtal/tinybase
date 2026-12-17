@@ -149,7 +149,7 @@ class DatabaseTest {
       db.execute("CREATE TABLE t (a INT PRIMARY KEY, b TEXT UNIQUE, c DOUBLE)");
       db.execute("CREATE INDEX t_c ON t (c)");
       assertThat(db.tables()).extracting("name").containsExactly("t");
-      assertThat(db.indexes()).extracting("name").contains("t_c").hasSize(2);
+      assertThat(db.indexes()).extracting("name").containsExactly("t_c");
     }
   }
 

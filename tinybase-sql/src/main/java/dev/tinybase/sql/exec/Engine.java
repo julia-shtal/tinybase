@@ -183,7 +183,7 @@ public final class Engine implements AutoCloseable {
     }
   }
 
-  /** The definitions of all indexes, including the hidden ones behind UNIQUE constraints. */
+  /** The definitions of the indexes made with CREATE INDEX; UNIQUE constraints are in the table. */
   public List<IndexSchema> indexes() {
     lock.readLock().lock();
     try {
