@@ -102,7 +102,8 @@ final class Estimator {
       double equal = equality(e.left(), e.right());
       return op == BinaryOp.EQ ? equal : 1 - equal;
     }
-    return op.isComparison() ? RANGE : OTHER;
+    // Range comparisons and any other operator share the same default guess.
+    return RANGE;
   }
 
   private double equality(BoundExpr left, BoundExpr right) {
