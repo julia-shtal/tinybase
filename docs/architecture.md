@@ -59,10 +59,10 @@ Solid arrows are child pointers; dotted arrows are the next-leaf chain used by r
 flowchart TB
   Engine --> Parser --> Binder --> Planner
   Planner --> Access["Access: PK / index slices"]
-  Planner --> Estimator["Estimator + TableStats"]
+  Planner --> Estimator["Estimator + TableStats + Histogram"]
   Planner --> Explain["PlanNode: EXPLAIN text"]
   Binder --> Dml[Dml: insert, update, delete]
-  Planner --> Ops["Scan / NestedLoopJoin / Filter / HashAggregate / Project / Distinct / Sort / Limit"]
+  Planner --> Ops["Scan / NestedLoopJoin / IndexNestedLoopJoin / HashJoin / Filter / HashAggregate / Project / Distinct / Sort / Limit"]
   Ops --> Table[TableInfo: clustered tree + index trees]
   Dml --> Table
   Dml --> Undo
@@ -70,7 +70,7 @@ flowchart TB
   Catalog --> Table
 ```
 
-`TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. `Planner` builds a `PlanNode` tree from the bound query; the same tree prints as `EXPLAIN` output and becomes the operators. `Access` chooses between a full scan and a primary key or secondary index slice by estimated cost (`Estimator` uses the `TableStats` that `ANALYZE` stores in the catalog tree), and `Dml` uses it to find rows for UPDATE and DELETE.
+`TableInfo` is the only place that writes rows: it keeps the clustered tree and every index tree in step and logs each change to `Undo`. `Planner` builds a `PlanNode` tree from the bound query; the same tree prints as `EXPLAIN` output and becomes the operators. `Access` chooses between a full scan and a primary key or secondary index slice by estimated cost (`Estimator` uses the `TableStats` and equi-depth `Histogram`s that `ANALYZE` stores in the catalog tree, and the values of the statement's parameters), and `Dml` uses it to find rows for UPDATE and DELETE. For every join `Planner` picks the cheapest of nested loops, an index nested-loop join and a hash join (`Operators.HashJoin` reads the right input into a map once and probes it with every left row).
 
 ## Transactions and recovery
 ```mermaid
