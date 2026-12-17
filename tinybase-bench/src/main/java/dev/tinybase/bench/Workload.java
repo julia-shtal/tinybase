@@ -52,4 +52,9 @@ final class Workload {
       db.commit();
     }
   }
+
+  /** Gathers statistics, which both engines need to plan the join well. */
+  static void analyze(Db db) {
+    db.execute("ANALYZE");
+  }
 }

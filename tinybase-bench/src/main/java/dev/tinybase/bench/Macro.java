@@ -90,6 +90,7 @@ public final class Macro {
       long t0 = System.nanoTime();
       Workload.load(db, rows);
       double insert = seconds(t0);
+      Workload.analyze(db);
 
       Db.Prepared point = db.prepare(Workload.POINT);
       Random random = new Random(SEED);
