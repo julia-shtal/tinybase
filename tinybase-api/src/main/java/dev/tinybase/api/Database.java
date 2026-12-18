@@ -98,6 +98,11 @@ public final class Database implements AutoCloseable {
     }
   }
 
+  /** Whether the calling thread has a transaction open (see {@link #inTransaction}). */
+  public boolean hasOpenTransaction() {
+    return engine.hasOpenTransaction();
+  }
+
   /** The definitions of all tables. */
   public List<TableSchema> tables() {
     return engine.tables();

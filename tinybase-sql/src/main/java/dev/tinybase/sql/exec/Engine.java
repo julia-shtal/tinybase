@@ -5,6 +5,7 @@ import dev.tinybase.sql.bind.Binder;
 import dev.tinybase.sql.bind.BoundExpr;
 import dev.tinybase.sql.bind.BoundStatement;
 import dev.tinybase.sql.catalog.IndexSchema;
+import dev.tinybase.sql.catalog.SqlType;
 import dev.tinybase.sql.catalog.TableSchema;
 import dev.tinybase.sql.parser.Parser;
 import dev.tinybase.storage.BufferPool;
@@ -304,6 +305,11 @@ public final class Engine implements AutoCloseable {
     return Result.ofCount(0);
   }
 
+  /** Whether the calling thread has a transaction open that it began with {@code BEGIN}. */
+  public boolean hasOpenTransaction() {
+    return explicitTransaction && lock.isWriteLockedByCurrentThread();
+  }
+
   private void requireOwnTransaction() {
     if (!explicitTransaction || !lock.isWriteLockedByCurrentThread()) {
       throw new SqlExecutionException("no transaction is open in this session");
@@ -376,7 +382,8 @@ public final class Engine implements AutoCloseable {
     } finally {
       root.close();
     }
-    return Result.ofRows(plan.names(), rows);
+    List<SqlType> types = select.outputs().stream().map(o -> o.expr().type()).toList();
+    return Result.ofRows(plan.names(), types, rows);
   }
 
   private Result analyze(BoundStatement.Analyze analyze) {
@@ -404,7 +411,7 @@ public final class Engine implements AutoCloseable {
           default -> List.of(statement.getClass().getSimpleName());
         };
     List<Object[]> rows = lines.stream().map(line -> new Object[] {line}).toList();
-    return Result.ofRows(List.of("plan"), rows);
+    return Result.ofRows(List.of("plan"), List.of(SqlType.TEXT), rows);
   }
 
   private List<String> modification(String verb, String table, BoundExpr where, Object[] params) {
