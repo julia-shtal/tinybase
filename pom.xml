@@ -15,6 +15,7 @@
     <module>tinybase-storage</module>
     <module>tinybase-sql</module>
     <module>tinybase-api</module>
+    <module>tinybase-jdbc</module>
     <module>tinybase-cli</module>
     <module>tinybase-bench</module>
     <module>tinybase-it</module>
@@ -57,6 +58,11 @@
       <dependency>
         <groupId>dev.tinybase</groupId>
         <artifactId>tinybase-api</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>dev.tinybase</groupId>
+        <artifactId>tinybase-jdbc</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

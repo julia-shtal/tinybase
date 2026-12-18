@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.tinybase.sql.SqlSyntaxException;
+import dev.tinybase.sql.catalog.SqlType;
 import dev.tinybase.sql.exec.Engine;
 import dev.tinybase.sql.exec.Result;
 import dev.tinybase.sql.exec.SqlExecutionException;
@@ -160,6 +161,33 @@ class DatabaseTest {
     db.close();
     assertThatThrownBy(() -> db.execute("SELECT 1")).isInstanceOf(SqlExecutionException.class);
     assertThatThrownBy(db::tables).isInstanceOf(SqlExecutionException.class);
+  }
+
+  @Test
+  void reportsWhetherTheCallingThreadHasATransactionOpen() throws Exception {
+    try (Database db = open();
+        ExecutorService other = Executors.newSingleThreadExecutor()) {
+      db.execute("CREATE TABLE t (a INT)");
+      assertThat(db.hasOpenTransaction()).isFalse();
+      db.execute("BEGIN");
+      assertThat(db.hasOpenTransaction()).isTrue();
+      assertThat(other.submit(db::hasOpenTransaction).get()).isFalse();
+      db.execute("ROLLBACK");
+      assertThat(db.hasOpenTransaction()).isFalse();
+    }
+  }
+
+  @Test
+  void resultsNameTheTypeOfEveryColumn() {
+    try (Database db = open()) {
+      db.execute("CREATE TABLE t (i INT, d DOUBLE, s TEXT, b BOOL)");
+      Result r = db.execute("SELECT i, d, s, b, i + 1, COUNT(*) FROM t GROUP BY i, d, s, b");
+      assertThat(r.types())
+          .containsExactly(
+              SqlType.INT, SqlType.DOUBLE, SqlType.TEXT, SqlType.BOOL, SqlType.INT, SqlType.INT);
+      assertThat(db.execute("EXPLAIN SELECT * FROM t").types()).containsExactly(SqlType.TEXT);
+      assertThat(db.execute("INSERT INTO t VALUES (1, 1.0, 'a', TRUE)").types()).isEmpty();
+    }
   }
 
   @Test
