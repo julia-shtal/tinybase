@@ -58,13 +58,46 @@ try (Database db = Database.open(Path.of("shop.tbdb"))) {
 
 A prepared statement parses its text once; names are resolved on every run, so it sees later schema changes. A `Database` and its prepared statements can be shared between threads: queries run in parallel, writes and transactions one at a time.
 
+## Use it through JDBC
+`tinybase-jdbc` is a JDBC driver on top of the embedded API. `./mvnw package -DskipTests` also builds `tinybase-jdbc/target/tinybase-jdbc-all.jar`, one jar with the engine inside, for tools that ask for a driver jar (class `dev.tinybase.jdbc.TinyDriver`, URL `jdbc:tinybase:<file>`).
+
+```java
+try (Connection c = DriverManager.getConnection("jdbc:tinybase:shop.tbdb")) {
+  try (Statement s = c.createStatement()) {
+    s.execute("CREATE TABLE item (id INT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE)");
+  }
+  c.setAutoCommit(false);
+  try (PreparedStatement insert = c.prepareStatement("INSERT INTO item VALUES (?, ?, ?)")) {
+    insert.setInt(1, 1); insert.setString(2, "pen"); insert.setDouble(3, 1.5);
+    insert.addBatch();
+    insert.setInt(1, 2); insert.setString(2, "ink"); insert.setDouble(3, 7.25);
+    insert.addBatch();
+    insert.executeBatch();
+  }
+  c.commit();
+  try (PreparedStatement q = c.prepareStatement("SELECT name FROM item WHERE price > ?")) {
+    q.setDouble(1, 2.0);
+    try (ResultSet rs = q.executeQuery()) {
+      while (rs.next()) System.out.println(rs.getString(1));
+    }
+  }
+}
+```
+
+What the driver does and does not do:
+- Types map as `INT` to `BIGINT`, `DOUBLE`, `TEXT` to `VARCHAR` and `BOOL` to `BOOLEAN`. Result column types are known even when a query returns no rows. There is no decimal, date or binary type, so those setters and getters are missing (`BigDecimal` is converted to and from `DOUBLE`).
+- Result sets are held in memory and may be forward-only or scroll-insensitive, never updatable. Generated keys, savepoints, stored procedures and isolation levels other than `SERIALIZABLE` are not supported and fail with `SQLFeatureNotSupportedException`.
+- Errors carry an SQLSTATE: `42000` for syntax, `23000` for constraint violations, `HY000` for other statement errors.
+- Connections to one file in the same JVM share one open database. After `setAutoCommit(false)` a transaction holds the engine's single writer role until `commit()` or `rollback()`, so other connections wait, even to read.
+- `DatabaseMetaData` answers `getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo` and the product and capability questions that tools ask.
+
 ## Commands
 | Task | Command |
 |---|---|
 | Build, test and run all checks | `./mvnw verify` |
 | Unit tests only | `./mvnw test` |
 | Integration tests only | `./mvnw verify -pl tinybase-it -am` |
-| Build the shell and the benchmark jars | `./mvnw package -DskipTests` |
+| Build the shell, the JDBC driver jar and the benchmark jars | `./mvnw package -DskipTests` |
 | Run the shell | `java -jar tinybase-cli/target/tinybase.jar <file>` |
 | Run the JMH benchmarks | `java -jar tinybase-bench/target/benchmarks.jar` (after packaging) |
 | Run the macro benchmark | `java -cp tinybase-bench/target/benchmarks.jar dev.tinybase.bench.Macro [--rows N]` |
@@ -97,6 +130,7 @@ More diagrams are in [docs/architecture.md](docs/architecture.md). Modules:
 | `tinybase-storage` | Pager, buffer pool, slotted pages, B+tree, WAL, recovery |
 | `tinybase-sql` | Lexer, parser, AST, binder, planner, executor |
 | `tinybase-api` | Embedded API (`Database.open`, prepared statements) |
+| `tinybase-jdbc` | JDBC driver (`jdbc:tinybase:<file>`) on top of the API |
 | `tinybase-cli` | Interactive shell |
 | `tinybase-bench` | JMH and macro benchmarks |
 | `tinybase-it` | Differential tests against SQLite, crash harness, fuzzing |

@@ -15,8 +15,10 @@ flowchart TB
 ```mermaid
 flowchart LR
   storage --> sql --> api
+  api --> jdbc
   api --> cli
   api --> bench
+  jdbc --> it
   api --> it
 ```
 
