@@ -1,0 +1,92 @@
+# How it works
+
+The storage layer reads and writes 4 KiB pages of a single file.
+
+```
+page:  | crc32c (4) | type (1) | reserved (3) | lsn (8) | payload ... up to 4096 |
+file:  | page 0: header (magic, version, page size, page count, catalog root, free-list head) | pages 1..n |
+```
+
+- **Pager** (`dev.tinybase.storage.Pager`): opens or creates the file under an exclusive lock, allocates pages from the free list (a LIFO linked list through the freed pages) or by extending the file, and stamps a CRC32C on every write and verifies it on every read. A flipped bit surfaces as a `CorruptPageException` naming the page.
+- **Buffer pool** (`BufferPool`, `PinnedPage`): a fixed number of frames. `fetch` and `allocate` return a pinned page; a pinned page is never evicted. Unpinned frames are reclaimed with the clock algorithm (one reference bit per frame, second chance) and dirty victims are written back first. If every frame is pinned, `BufferPoolExhaustedException` is thrown.
+
+The acceptance test (`BufferPoolStressTest`) runs 60,000 random reads, overwrites, allocations, frees, pins, flushes and reopens through a 16-frame pool and compares every page with an in-memory model, then scans the file to verify all checksums and the free list.
+
+## B+tree
+`dev.tinybase.storage.btree.BTree` maps byte-string keys to byte-string values (unsigned lexicographic order) on top of the buffer pool. Tables will use one tree keyed by primary key; secondary indexes another.
+
+```
+interior page:  | header | slots ->            free             <- cells | rightmost child |
+                  cell = key length, child page, key        (child holds keys below the key)
+leaf page:      | header | slots ->            free             <- cells | next leaf |
+                  cell = key length, value length, key, value        (or first overflow page)
+overflow page:  | header | next page | up to 4,076 bytes of one large value |
+```
+
+- **Search** follows separator keys from the root to a leaf and binary-searches the slot array.
+- **Insert** splits a full page at its byte midpoint and pushes the separator into the parent; splits can travel up to the root. The root page id never changes: a root split moves the old root into a new child, so one integer identifies a tree.
+- **Delete** removes the cell and, if the page falls below a quarter full, merges it with a neighbour when both fit on one page, otherwise moves cells across so they are about equally full. A changed separator can overflow the parent, which then splits like on insert. An interior root left with one child is replaced by that child, and freed pages return to the pager's free list.
+- **Range scans** (`range(from, to)`) walk the leaf chain. A cursor keeps no pages pinned, and if the tree changes between calls it finds its place again from the last key it returned.
+- **Large values** (over 768 bytes) live in chains of overflow pages, which keeps every leaf cell small enough that a split always works. Keys are limited to 512 bytes.
+- `BTree.verify()` checks page types, slot layout, key order and separator bounds, equal leaf depth, overflow chains and the leaf chain, and returns the tree's shape.
+
+The acceptance tests (`BTreePropertyTest`) apply random sequences of put, delete, get and range operations to the tree and to a `java.util.TreeMap` through a 12-frame pool, compare every answer and call `verify()` after every operation. A 25,000-operation run mixes splits, merges and overflow values, and another test reopens the file 30 times between batches.
+
+## SQL front end
+`tinybase-sql` turns text into a checked, typed tree in three steps, each in its own package:
+
+```
+SQL text --Lexer--> tokens --Parser--> AST (ast) --Binder + Catalog--> BoundStatement (bind)
+```
+
+- **Parser** (`Parser.parse`, `Parser.parseScript`): recursive descent with precedence levels `OR < AND < NOT < comparisons/IS/LIKE/IN/BETWEEN < + - < * / % < unary`. It covers `CREATE/DROP TABLE`, `CREATE/DROP INDEX`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT` (DISTINCT, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, inner and left joins), `BEGIN/COMMIT/ROLLBACK`, `EXPLAIN` and `ANALYZE`, with `?` parameters.
+- **Errors** name the position and what was expected, for example `3:12: expected expression but found ';'` or `1:25: unterminated string, missing closing '`. Whatever the input, the parser throws only `SqlSyntaxException`.
+- **Binder** (`new Binder(catalog).bind(statement)`): resolves tables, aliases and columns to ordinals, infers types, checks GROUP BY rules and assignments, and fails with `SqlBindException` such as `1:8: column 'id' is ambiguous: it is in both 'u' and 'o'; write it as table.column`.
+- **`SqlFormatter`** prints any statement as canonical, fully parenthesized SQL; it backs the golden tests and default output column names.
+
+The acceptance tests are golden files (`tinybase-sql/src/test/resources/golden/parser`), a table of exact parser and binder error messages, a round-trip check (parse, print, parse, print gives the same text) and a fuzz test with random text, random token sequences, mutated valid statements and every prefix of a script.
+
+## Execution
+`dev.tinybase.sql.exec.Engine` runs SQL against a database file. The embedded API (`Database`) is a thin layer over it that adds prepared statements and a transaction helper; the engine can be used directly too:
+
+```java
+try (Engine db = Engine.open(Path.of("shop.tbdb"))) {
+  db.execute("CREATE TABLE item (id INT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE)");
+  db.execute("INSERT INTO item VALUES (1, 'pen', 1.5), (2, 'ink', 7.25)");
+  Result r = db.execute("SELECT name FROM item WHERE price > ? ORDER BY name", 2.0);
+}
+```
+
+- **Storage of tables.** A table is a B+tree keyed by its primary key (or a hidden row id). Keys are encoded so that byte order equals SQL order (`KeyCodec`); a row is a null bitmap, fixed-width fields, then text offsets and data (`RowCodec`). A secondary index is a second tree whose keys are the indexed columns followed by the row key; UNIQUE constraints are hidden unique indexes.
+- **Catalog.** One more B+tree, rooted at the catalog page id in the file header, holds every table and index definition with the root page of its tree. Reopening the file reads it back.
+- **Queries.** The binder's output becomes a tree of Volcano operators (`open/next/close`): `Scan`, `NestedLoopJoin` (inner and left), `Filter`, `HashAggregate` (COUNT, SUM, AVG, MIN, MAX, DISTINCT), `Project`, `Distinct`, `Sort` and `Limit`. `ORDER BY` spills sorted runs to temporary files when its memory budget is exceeded and merges them.
+- **Writes.** INSERT, UPDATE and DELETE enforce PRIMARY KEY, UNIQUE and NOT NULL and keep indexes in step. Each statement logs its tree changes and undoes them if it fails, so a statement is all or nothing even inside a transaction. Row search uses indexes too (see Planner and EXPLAIN).
+
+The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schemas, rows and statements (joins, grouping, DISTINCT, LIMIT/OFFSET, NULLs, constraint violations, UPDATE and DELETE), runs each on TinyBase and on SQLite, and requires identical rows, affected counts and success or failure; it also compares the tables after reopening the file. The default run is 60 workloads, and 400 workloads (about 33,000 queries) agreed with SQLite when this milestone was finished.
+
+## Planner and EXPLAIN
+`Planner` chooses an access path per table and a join order. `EXPLAIN <statement>` returns the chosen plan as text, one line per row, for example `IndexScan item using item_cat_price (cat = 3, price > 100)`.
+
+- **Access paths** (`Access`): a full scan (`SeqScan`) or a range of the primary key tree or of a secondary index (`IndexScan`). Equalities on a leading prefix of the index columns plus one range on the next column become the scan bounds. The whole `WHERE` is applied again above every index scan, so bounds only have to select a superset of the answer. `OR` and expressions such as `id + 0 = 1` use a full scan.
+- **Cost model**: 3 per tree descent, 1 per row read, and 3 more per row fetched through a secondary index. The cheapest path wins.
+- **Statistics**: `ANALYZE [table]` counts rows, distinct values and NULLs per column, builds an equi-depth histogram (32 buckets, from a sample of up to 4,096 values) of every INT, DOUBLE and TEXT column, and stores it all in the catalog tree, so it survives a restart. Histograms size ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`) for both scans and index slices; on a column where 95 % of the values are below 100, `v > 1000` is estimated at about 5 % of the rows instead of the default third, which is what makes the index win. Without `ANALYZE` the planner assumes 1000 rows and `rows / 10` distinct values. Statistics are not refreshed automatically; run `ANALYZE` after bulk changes.
+- **Parameters**: a plan is made for every execution, so the values of `?` are known and are used for the estimates like literals. `EXPLAIN` still prints `?1`, and `EXPLAIN` without values uses the default guesses.
+- **Join algorithms**: for every join the cheapest of three is chosen. *Nested loops* scan the right input again for every left row. An *index nested-loop join* looks the right table up in an index with a value from the left row, which is best when few left rows remain. A *hash join* reads the right input once into an in-memory table keyed by the columns of the join's equalities (`a.x = b.y`, also expressions, several keys, `INT` against `DOUBLE`) and probes it with every left row; any other condition of the join is checked on each candidate pair. It handles inner and left joins, and a NULL key never matches. The hash table is not spilled to disk, so the planner does not consider a hash join whose input it estimates at more than 1,000,000 rows. Sort-merge join is not implemented.
+- **Join order**: for up to four tables joined only with inner joins, dynamic programming over left-deep orders picks the cheapest, which also picks the smaller input as the hashed side. Other queries join in the written order.
+
+The acceptance tests are `PlannerTest` and `HashJoinTest` (plan choice for indexed and non-indexed predicates, skewed data, parameters, joins, `ANALYZE`; hash joins agree with forced nested loops on random data with NULLs, duplicates, mixed number types, residual conditions and left joins), `HistogramTest` (accuracy on uniform and skewed data, storage format), the differential test against SQLite, which exercises index scans and hash joins, and `IndexSpeedupTest`, where point lookups and ranges ran 24 to 50 times faster with an index (the test requires 10 times). Making a hash join treat NULL keys as equal is caught by the differential test on its first workload.
+
+## Transactions and recovery
+Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: queries run in parallel, a writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive, so readers never see uncommitted rows.
+
+```
+database file  tinybase.tbdb      pages, checksummed, written lazily
+log file       tinybase.tbdb-wal  header | record* where record = length, crc32c, PAGE(page id, offset, bytes) ... COMMIT
+```
+
+- **No-steal.** Pages changed by an open transaction stay in the buffer pool and are never written to the data file, so the file always holds the state before the transaction. That is why there is no undo: `ROLLBACK` drops the changed frames. The limit is that one transaction can change at most as many pages as the pool has frames.
+- **Commit.** For every changed page the pool compares the page with the file, builds records for the byte ranges that differ, appends them with a commit record in a single write and forces the log. Then the transaction is durable; the pages themselves are written later by eviction or a checkpoint.
+- **Checkpoint.** When the log passes 4 MiB (and on close) all dirty pages are written, the data file is synced and the log is emptied.
+- **Recovery.** On open, the committed transactions in the log are replayed into the file in order; a transaction without a complete commit record (a torn tail, or a crash before the commit was logged) is ignored. Replay only sets bytes to their committed values, so it can be interrupted and repeated. The header page and the free list are ordinary pages in the log too, so allocations and the catalog root are recovered with the data.
+
+The acceptance test (`CrashRecoveryTest` in `tinybase-it`) starts a child JVM that commits random transactions (inserts, deletes, transfers, large values, rollbacks), kills it without warning after a random time, reopens the same file and checks that every acknowledged transaction is there, at most one more is, and that all tables equal a model that applied exactly those transactions. It repeats this 100 times on one file, so each round recovers from the previous kill; in 150 rounds with different seeds, 89 kills left log records to replay and the result was always correct. `TransactionTest` covers the storage layer with random B+tree operations, rollbacks and simulated crashes, torn log tails and damaged records.
