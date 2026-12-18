@@ -20,6 +20,10 @@
       <artifactId>tinybase-api</artifactId>
     </dependency>
     <dependency>
+      <groupId>dev.tinybase</groupId>
+      <artifactId>tinybase-jdbc</artifactId>
+    </dependency>
+    <dependency>
       <groupId>org.xerial</groupId>
       <artifactId>sqlite-jdbc</artifactId>
       <scope>test</scope>

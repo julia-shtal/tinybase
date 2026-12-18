@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -31,6 +32,7 @@ class DifferentialTest {
 
   private static final long SEED = Long.getLong("tinybase.diff.seed", 20261216L);
   private static final int ITERATIONS = Integer.getInteger("tinybase.diff.iterations", 60);
+  private static final int JDBC_ITERATIONS = Integer.getInteger("tinybase.diff.jdbc.iterations", 8);
   private static final int STATEMENTS = Integer.getInteger("tinybase.diff.statements", 60);
 
   @TempDir Path dir;
@@ -48,10 +50,20 @@ class DifferentialTest {
 
   @Test
   void randomWorkloadsGiveTheSameAnswersAsSqlite() throws Exception {
-    for (int i = 0; i < ITERATIONS; i++) {
+    runAll(ITERATIONS, false);
+  }
+
+  /** The same workloads through the JDBC driver, which also checks its type and value mapping. */
+  @Test
+  void randomWorkloadsThroughJdbcGiveTheSameAnswersAsSqlite() throws Exception {
+    runAll(JDBC_ITERATIONS, true);
+  }
+
+  private void runAll(int iterations, boolean viaJdbc) throws Exception {
+    for (int i = 0; i < iterations; i++) {
       long seed = SEED + i;
       try {
-        runWorkload(seed, dir.resolve("diff-" + i + ".tbdb"));
+        runWorkload(seed, dir.resolve("diff-" + i + ".tbdb"), viaJdbc);
       } catch (AssertionError | RuntimeException e) {
         throw new AssertionError("workload with seed " + seed + " failed: " + e.getMessage(), e);
       }
@@ -63,7 +75,7 @@ class DifferentialTest {
     assertThat(agreedFailures).as("constraint violations seen on both sides").isPositive();
   }
 
-  private void runWorkload(long seed, Path file) throws Exception {
+  private void runWorkload(long seed, Path file, boolean viaJdbc) throws Exception {
     Random random = new Random(seed);
     RandomSql sql = new RandomSql(random);
     List<Table> tables = new ArrayList<>();
@@ -77,17 +89,21 @@ class DifferentialTest {
         s.execute("PRAGMA case_sensitive_like = ON");
       }
       List<String> log = new ArrayList<>();
-      try (Engine mine = Engine.open(file, options)) {
-        workload(random, sql, tables, mine, lite, log);
-        mine.verifyIntegrity();
-      }
-      try (Engine reopened = Engine.open(file, options)) {
-        for (Table table : tables) {
-          compare(
-              "after reopen: " + RandomSql.dump(table),
-              run(reopened, RandomSql.dump(table)),
-              run(lite, RandomSql.dump(table)),
-              log);
+      if (viaJdbc) {
+        String url = "jdbc:tinybase:" + file;
+        try (Connection mine = DriverManager.getConnection(url)) {
+          workload(random, sql, tables, s -> run(mine, s), lite, log);
+        }
+        try (Connection reopened = DriverManager.getConnection(url)) {
+          compareAfterReopen(tables, s -> run(reopened, s), lite, log);
+        }
+      } else {
+        try (Engine mine = Engine.open(file, options)) {
+          workload(random, sql, tables, s -> run(mine, s), lite, log);
+          mine.verifyIntegrity();
+        }
+        try (Engine reopened = Engine.open(file, options)) {
+          compareAfterReopen(tables, s -> run(reopened, s), lite, log);
         }
       }
     }
@@ -97,7 +113,7 @@ class DifferentialTest {
       Random random,
       RandomSql sql,
       List<Table> tables,
-      Engine mine,
+      Function<String, Outcome> mine,
       Connection lite,
       List<String> log) {
     {
@@ -115,7 +131,7 @@ class DifferentialTest {
       boolean analyzes = random.nextInt(3) == 0;
       for (int n = 0; n < STATEMENTS; n++) {
         if (analyzes && random.nextInt(15) == 0) {
-          mine.execute("ANALYZE");
+          mine.apply("ANALYZE");
           log.add("ANALYZE");
         }
         Table table = tables.get(random.nextInt(tables.size()));
@@ -143,9 +159,22 @@ class DifferentialTest {
     }
   }
 
-  private void both(Engine mine, Connection lite, String mySql, String liteSql, List<String> log) {
+  private void both(
+      Function<String, Outcome> mine,
+      Connection lite,
+      String mySql,
+      String liteSql,
+      List<String> log) {
     log.add(mySql);
-    compare(mySql, run(mine, mySql), run(lite, liteSql), log);
+    compare(mySql, mine.apply(mySql), run(lite, liteSql), log);
+  }
+
+  private void compareAfterReopen(
+      List<Table> tables, Function<String, Outcome> mine, Connection lite, List<String> log) {
+    for (Table table : tables) {
+      String dump = RandomSql.dump(table);
+      compare("after reopen: " + dump, mine.apply(dump), run(lite, dump), log);
+    }
   }
 
   private void compare(String sql, Outcome mine, Outcome expected, List<String> log) {
