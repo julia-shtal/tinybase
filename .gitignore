@@ -6,3 +6,4 @@ target/
 *.tbdb-wal
 .DS_Store
 .jqwik-database
+CLAUDE.md
