@@ -78,7 +78,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 - [x] README: architecture diagram, page layout figure, recovery explanation, benchmark table.
 
 ### Stretch
-- S1 MVCC snapshot isolation. S2 JDBC driver (done; `tinybase-jdbc`, URL `jdbc:tinybase:<file>`). S3 Hash join + histograms (done; sort-merge join was left out, see docs/DECISIONS.md). S4 Postgres wire protocol (`psql` can connect).
+- S1 MVCC snapshot isolation. S2 JDBC driver (done; `tinybase-jdbc`, URL `jdbc:tinybase:<file>`). S3 Hash join + histograms (done; sort-merge join was left out, see docs/DECISIONS.md). S4 Postgres wire protocol (done; `tinybase-pg`, tested with the PostgreSQL JDBC driver and raw messages; `psql` itself was not run, see docs/DECISIONS.md).
 
 ## Testing strategy
 Property tests for storage, differential SQL tests vs SQLite, crash-recovery harness, fuzzing the parser with random byte strings (must never throw anything but `SqlSyntaxException`).
