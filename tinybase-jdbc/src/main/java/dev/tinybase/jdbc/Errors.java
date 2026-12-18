@@ -1,5 +1,6 @@
 package dev.tinybase.jdbc;
 
+import dev.tinybase.sql.SqlBindException;
 import dev.tinybase.sql.SqlSyntaxException;
 import dev.tinybase.sql.exec.ConstraintViolationException;
 import dev.tinybase.sql.exec.SqlExecutionException;
@@ -23,6 +24,7 @@ final class Errors {
   static SQLException of(RuntimeException e) {
     return switch (e) {
       case SqlSyntaxException s -> new SQLSyntaxErrorException(s.getMessage(), "42000", s);
+      case SqlBindException b -> new SQLSyntaxErrorException(b.getMessage(), "42000", b);
       case ConstraintViolationException c ->
           new SQLIntegrityConstraintViolationException(c.getMessage(), "23000", c);
       case SqlExecutionException x -> new SQLException(x.getMessage(), GENERAL, x);

@@ -224,6 +224,34 @@ public final class Engine implements AutoCloseable {
     }
   }
 
+  /**
+   * The columns and their types that {@code statement} would return, without running it: a result
+   * with no rows, and no columns for a statement that returns none. Names are resolved against the
+   * current catalog, so an unknown table fails here as it would when the statement runs.
+   */
+  public Result describe(Statement statement) {
+    lock.readLock().lock();
+    try {
+      requireOpen();
+      return switch (statement) {
+        case Statement.Select s -> {
+          BoundStatement.Select bound = (BoundStatement.Select) new Binder(catalog).bind(s);
+          yield Result.ofRows(
+              bound.outputs().stream().map(BoundStatement.Output::name).toList(),
+              bound.outputs().stream().map(o -> o.expr().type()).toList(),
+              List.of());
+        }
+        case Statement.Explain e -> {
+          new Binder(catalog).bind(e);
+          yield Result.ofRows(List.of("plan"), List.of(SqlType.TEXT), List.of());
+        }
+        default -> Result.ofCount(0);
+      };
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
   private Result query(Statement statement, Object[] params) {
     lock.readLock().lock();
     try {

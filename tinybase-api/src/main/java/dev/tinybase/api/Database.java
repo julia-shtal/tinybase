@@ -1,5 +1,6 @@
 package dev.tinybase.api;
 
+import dev.tinybase.sql.ast.Statement;
 import dev.tinybase.sql.catalog.IndexSchema;
 import dev.tinybase.sql.catalog.TableSchema;
 import dev.tinybase.sql.exec.Engine;
@@ -46,6 +47,16 @@ public final class Database implements AutoCloseable {
   /** Runs one statement. */
   public Result execute(String sql, Object... params) {
     return engine.execute(sql, params);
+  }
+
+  /** Runs a statement that was parsed earlier, for callers that need its kind as well. */
+  public Result execute(Statement statement, Object... params) {
+    return engine.execute(statement, params);
+  }
+
+  /** The result columns of a statement without running it; see {@link Engine#describe}. */
+  public Result describe(Statement statement) {
+    return engine.describe(statement);
   }
 
   /** Parses one statement now so that it can be run many times without parsing again. */

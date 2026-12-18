@@ -16,6 +16,7 @@ flowchart TB
 flowchart LR
   storage --> sql --> api
   api --> jdbc
+  api --> pg
   api --> cli
   api --> bench
   jdbc --> it
@@ -40,6 +41,24 @@ flowchart TB
 ```
 
 `Database` adds prepared statements and `inTransaction` to `Engine` and nothing else. `Shell` has no dependency on JLine, only `Main` does. The benchmarks run one `Workload` through the `Db` adapter on both TinyBase and SQLite.
+
+## PostgreSQL server
+```mermaid
+sequenceDiagram
+  participant C as Client (psql, JDBC)
+  participant S as PgSession (thread per connection)
+  participant D as api.Database
+  C->>S: SSLRequest
+  S-->>C: N
+  C->>S: StartupMessage (3.0)
+  S-->>C: AuthenticationOk, ParameterStatus..., BackendKeyData, ReadyForQuery
+  C->>S: Parse / Bind / Describe / Execute / Sync
+  S->>D: describe(statement), execute(statement, params)
+  S-->>C: ParseComplete, BindComplete, RowDescription, DataRow..., CommandComplete, ReadyForQuery
+  C->>S: Terminate
+```
+
+`PgServer` accepts connections and starts one `PgSession` thread for each. The thread matters: the engine ties `BEGIN ... COMMIT` to the thread that began it, so a session that stays on its own thread gets transactions for free. `Placeholders` turns `$n` into `?`, `PgTypes` converts values in text and binary format, `CommandTags` writes the `INSERT 0 1` style tags, and `PgException` maps engine exceptions to SQLSTATE codes. Malformed messages end the connection with a FATAL error; other errors fail the statement and, in the extended protocol, the messages up to the next Sync.
 
 ## B+tree
 ```mermaid

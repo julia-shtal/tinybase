@@ -4,10 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.tinybase.sql.SqlSyntaxException;
+import dev.tinybase.sql.ast.Statement;
 import dev.tinybase.sql.catalog.SqlType;
 import dev.tinybase.sql.exec.Engine;
 import dev.tinybase.sql.exec.Result;
 import dev.tinybase.sql.exec.SqlExecutionException;
+import dev.tinybase.sql.parser.Parser;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -187,6 +189,29 @@ class DatabaseTest {
               SqlType.INT, SqlType.DOUBLE, SqlType.TEXT, SqlType.BOOL, SqlType.INT, SqlType.INT);
       assertThat(db.execute("EXPLAIN SELECT * FROM t").types()).containsExactly(SqlType.TEXT);
       assertThat(db.execute("INSERT INTO t VALUES (1, 1.0, 'a', TRUE)").types()).isEmpty();
+    }
+  }
+
+  @Test
+  void parsedStatementsCanBeRunAndDescribedWithoutRunningThem() {
+    try (Database db = open()) {
+      db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+      Statement insert = Parser.parse("INSERT INTO t VALUES (?, ?)");
+      assertThat(db.describe(insert).columns()).isEmpty();
+      assertThat(db.execute(insert, 1L, "a").affected()).isEqualTo(1);
+
+      Statement select = Parser.parse("SELECT name AS label, id + 1 FROM t");
+      Result described = db.describe(select);
+      assertThat(described.columns()).hasSize(2).first().isEqualTo("label");
+      assertThat(described.types()).containsExactly(SqlType.TEXT, SqlType.INT);
+      assertThat(described.rows()).isEmpty();
+      assertThat(described.columns()).isEqualTo(db.execute(select).columns());
+
+      assertThat(db.describe(Parser.parse("EXPLAIN SELECT * FROM t")).columns())
+          .containsExactly("plan");
+      assertThatThrownBy(() -> db.describe(Parser.parse("SELECT * FROM missing")))
+          .isInstanceOf(RuntimeException.class);
+      assertThat(db.execute("SELECT COUNT(*) FROM t").rows().get(0)[0]).isEqualTo(1L);
     }
   }
 

@@ -508,6 +508,11 @@ class JdbcDriverTest {
           .extracting(e -> ((SQLException) e).getSQLState())
           .isEqualTo("42000");
       assertThatThrownBy(() -> s.execute("SELECT * FROM missing"))
+          .isInstanceOf(SQLSyntaxErrorException.class)
+          .hasMessageNotContaining("SqlBindException")
+          .extracting(e -> ((SQLException) e).getSQLState())
+          .isEqualTo("42000");
+      assertThatThrownBy(() -> s.execute("SELECT 9223372036854775807 + 1"))
           .isInstanceOf(SQLException.class)
           .extracting(e -> ((SQLException) e).getSQLState())
           .isEqualTo("HY000");
