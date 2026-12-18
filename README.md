@@ -294,3 +294,6 @@ java -jar tinybase-bench/target/benchmarks.jar                                # 
 
 ## Design decisions
 Logged in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## License
+Copyright (c) 2026 Julia Shtal. All rights reserved. No permission is granted to use, copy, modify, merge, publish, distribute, sublicense or sell this software without prior written permission; see [LICENSE](LICENSE).
