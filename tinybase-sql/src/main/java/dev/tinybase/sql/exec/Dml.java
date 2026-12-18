@@ -94,7 +94,7 @@ final class Dml {
         where == null ? null : new ExprCompiler(new int[] {0}, Map.of(), params).compile(where);
     List<Match> matches = new ArrayList<>();
     Access.RowCursor cursor =
-        Planner.accessFor(table, where)
+        Planner.accessFor(table, where, params)
             .prepare(new ExprCompiler(new int[] {0}, Map.of(), params))
             .open(new Object[0]);
     Object[] row;

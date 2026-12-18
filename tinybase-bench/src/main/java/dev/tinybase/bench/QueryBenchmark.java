@@ -44,6 +44,7 @@ public class QueryBenchmark {
     Path file = dir.resolve("bench.db");
     db = engine.equals("tinybase") ? Db.tinybase(file) : Db.sqlite(file);
     Workload.load(db, ROWS);
+    Workload.analyze(db);
     point = db.prepare(Workload.POINT);
     range = db.prepare(Workload.RANGE);
     join = db.prepare(Workload.JOIN);
@@ -70,5 +71,11 @@ public class QueryBenchmark {
   public long joinGroupBy1000Rows() {
     long start = ThreadLocalRandom.current().nextLong(ROWS - 1000);
     return join.run(start, start + 999);
+  }
+
+  @Benchmark
+  public long joinGroupBy20000Rows() {
+    long start = ThreadLocalRandom.current().nextLong(ROWS - 20_000);
+    return join.run(start, start + 19_999);
   }
 }

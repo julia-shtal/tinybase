@@ -2,6 +2,7 @@ package dev.tinybase.sql.exec;
 
 import dev.tinybase.sql.ast.Statement.JoinKind;
 import dev.tinybase.sql.bind.BoundExpr;
+import dev.tinybase.sql.catalog.SqlType;
 import dev.tinybase.sql.exec.ExprCompiler.Eval;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -230,6 +231,102 @@ abstract class PlanNode {
     @Override
     List<PlanNode> children() {
       return List.of(left);
+    }
+  }
+
+  /**
+   * Joins by hashing the right input and probing it with the key of every left row; the keys are
+   * the two sides of the equalities in the join condition.
+   */
+  static final class HashJoin extends PlanNode {
+    private final PlanNode left;
+    private final PlanNode right;
+    private final JoinKind kind;
+    private final List<BoundExpr> leftKeys;
+    private final List<BoundExpr> rightKeys;
+    private final List<BoundExpr> residual;
+    private final int[] leftOffsets;
+    private final int[] rightOffsets;
+    private final int[] offsets;
+    private final int rightWidth;
+    private final List<String> names;
+
+    HashJoin(
+        PlanNode left,
+        PlanNode right,
+        JoinKind kind,
+        List<BoundExpr> leftKeys,
+        List<BoundExpr> rightKeys,
+        List<BoundExpr> residual,
+        int[] leftOffsets,
+        int[] rightOffsets,
+        int[] offsets,
+        int rightWidth,
+        List<String> names,
+        double rows,
+        double cost) {
+      super(rows, cost);
+      this.left = left;
+      this.right = right;
+      this.kind = kind;
+      this.leftKeys = leftKeys;
+      this.rightKeys = rightKeys;
+      this.residual = residual;
+      this.leftOffsets = leftOffsets;
+      this.rightOffsets = rightOffsets;
+      this.offsets = offsets;
+      this.rightWidth = rightWidth;
+      this.names = names;
+    }
+
+    @Override
+    Operator build(Env env) {
+      ExprCompiler leftCompiler = new ExprCompiler(leftOffsets, Map.of(), env.params());
+      ExprCompiler rightCompiler = new ExprCompiler(rightOffsets, Map.of(), env.params());
+      List<Eval> leftEvals = new ArrayList<>();
+      List<Eval> rightEvals = new ArrayList<>();
+      for (int i = 0; i < leftKeys.size(); i++) {
+        // A number compares as a double as soon as either side is one, so both are hashed as one.
+        boolean asDouble =
+            leftKeys.get(i).type() == SqlType.DOUBLE || rightKeys.get(i).type() == SqlType.DOUBLE;
+        leftEvals.add(key(leftCompiler.compile(leftKeys.get(i)), asDouble));
+        rightEvals.add(key(rightCompiler.compile(rightKeys.get(i)), asDouble));
+      }
+      Eval rest = all(new ExprCompiler(offsets, Map.of(), env.params()), residual);
+      return new Operators.HashJoin(
+          left.build(env), right.build(env), kind, leftEvals, rightEvals, rest, rightWidth);
+    }
+
+    /** Makes equal numbers hash alike: INT to DOUBLE where needed, and -0.0 to 0.0. */
+    private static Eval key(Eval eval, boolean asDouble) {
+      if (!asDouble) {
+        return eval;
+      }
+      return row -> {
+        Object value = eval.eval(row);
+        if (value instanceof Long l) {
+          return Values.noNegativeZero((double) l);
+        }
+        return value instanceof Double d ? Values.noNegativeZero(d) : value;
+      };
+    }
+
+    @Override
+    String label() {
+      List<String> pairs = new ArrayList<>();
+      for (int i = 0; i < leftKeys.size(); i++) {
+        pairs.add(Exprs.text(leftKeys.get(i), names) + " = " + Exprs.text(rightKeys.get(i), names));
+      }
+      return "HashJoin "
+          + kind
+          + " on "
+          + String.join(" AND ", pairs)
+          + (residual.isEmpty() ? "" : " residual " + text(residual, names));
+    }
+
+    @Override
+    List<PlanNode> children() {
+      return List.of(left, right);
     }
   }
 

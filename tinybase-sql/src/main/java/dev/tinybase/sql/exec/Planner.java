@@ -1,5 +1,6 @@
 package dev.tinybase.sql.exec;
 
+import dev.tinybase.sql.ast.BinaryOp;
 import dev.tinybase.sql.ast.Statement.JoinKind;
 import dev.tinybase.sql.bind.BoundExpr;
 import dev.tinybase.sql.bind.BoundStatement.Join;
@@ -23,8 +24,9 @@ import java.util.TreeSet;
  *   <li>the access path of every table: full scan, primary key range or secondary index slice, from
  *       the conditions that mention only that table;
  *   <li>the join algorithm of every join: nested loops (the right input is scanned again for each
- *       left row) or an index nested-loop join (the right table is looked up in an index with
- *       values from the left row);
+ *       left row), an index nested-loop join (the right table is looked up in an index with values
+ *       from the left row) or a hash join (the right input is hashed once on the columns of the
+ *       equalities in the join condition and probed with every left row);
  *   <li>the join order, for inner joins of up to {@value #MAX_REORDERED} tables, by dynamic
  *       programming over left-deep orders. With a LEFT JOIN, or more tables, the written order is
  *       kept.
@@ -40,21 +42,34 @@ final class Planner {
   /** Largest number of tables whose order is searched exhaustively. */
   static final int MAX_REORDERED = 4;
 
+  /**
+   * Most rows the planner lets a hash join hold in memory, by estimate. The join keeps its whole
+   * right input; beyond this a join that can use nested loops or an index is safer.
+   */
+  static final double HASH_BUILD_MAX_ROWS = 1_000_000;
+
   /** A runnable plan; the first {@code width} columns of its rows are the answer. */
   record Plan(PlanNode root, List<String> names, int width) {}
+
+  /**
+   * The equalities usable as hash join keys (left and right side of each) and the other conditions.
+   */
+  private record Equalities(List<BoundExpr> left, List<BoundExpr> right, List<BoundExpr> rest) {}
 
   /** A plan for some tables, with the order in which their columns appear in its rows. */
   private record Joined(PlanNode node, List<Integer> order) {}
 
   private final PersistentCatalog catalog;
+  private final Object[] params;
 
-  Planner(PersistentCatalog catalog) {
+  Planner(PersistentCatalog catalog, Object[] params) {
     this.catalog = catalog;
+    this.params = params;
   }
 
   /** The cheapest way to read the rows of {@code table} that satisfy {@code where}. */
-  static Access accessFor(TableInfo table, BoundExpr where) {
-    Estimator estimator = new Estimator(List.of(table));
+  static Access accessFor(TableInfo table, BoundExpr where, Object[] params) {
+    Estimator estimator = new Estimator(List.of(table), params);
     return Access.cheapest(
         Access.candidates(table, 0, Exprs.conjuncts(where), Set.of(), estimator));
   }
@@ -64,7 +79,7 @@ final class Planner {
     List<TableInfo> tables =
         sources.stream().map(s -> catalog.tableInfo(s.table().name())).toList();
     List<String> names = sources.stream().map(Source::alias).toList();
-    Estimator estimator = new Estimator(tables);
+    Estimator estimator = new Estimator(tables, params);
     Query query = new Query(select, tables, names, estimator);
 
     Joined joined = query.joinTree();
@@ -343,7 +358,59 @@ final class Planner {
                   indexCost);
         }
       }
+      Equalities keys = equalities(conditions, left.order(), t);
+      if (keys != null && right.rows <= HASH_BUILD_MAX_ROWS) {
+        double hashCost =
+            leftNode.cost + right.cost + right.rows * 0.2 + leftNode.rows * 0.1 + rows * 0.1;
+        if (hashCost < best.cost) {
+          best =
+              new PlanNode.HashJoin(
+                  leftNode,
+                  right,
+                  kind,
+                  keys.left(),
+                  keys.right(),
+                  keys.rest(),
+                  leftOffsets,
+                  offsetsFor(tables, List.of(t)),
+                  offsets,
+                  rightWidth,
+                  names,
+                  rows,
+                  hashCost);
+        }
+      }
       return new Joined(best, order);
+    }
+
+    /**
+     * The conditions of a join split into the equalities between an expression of the tables
+     * already joined and an expression of the table {@code t}, which a hash join can use as keys,
+     * and the rest; null if there is no such equality.
+     */
+    private Equalities equalities(List<BoundExpr> conditions, List<Integer> joined, int t) {
+      List<BoundExpr> leftKeys = new ArrayList<>();
+      List<BoundExpr> rightKeys = new ArrayList<>();
+      List<BoundExpr> rest = new ArrayList<>();
+      Set<Integer> present = Set.copyOf(joined);
+      for (BoundExpr condition : conditions) {
+        if (condition instanceof BoundExpr.Binary b && b.op() == BinaryOp.EQ) {
+          Set<Integer> a = Exprs.sources(b.left());
+          Set<Integer> c = Exprs.sources(b.right());
+          if (!a.isEmpty() && present.containsAll(a) && c.equals(Set.of(t))) {
+            leftKeys.add(b.left());
+            rightKeys.add(b.right());
+            continue;
+          }
+          if (!c.isEmpty() && present.containsAll(c) && a.equals(Set.of(t))) {
+            leftKeys.add(b.right());
+            rightKeys.add(b.left());
+            continue;
+          }
+        }
+        rest.add(condition);
+      }
+      return leftKeys.isEmpty() ? null : new Equalities(leftKeys, rightKeys, rest);
     }
   }
 }

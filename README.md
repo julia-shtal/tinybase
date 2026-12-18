@@ -171,10 +171,12 @@ The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schem
 
 - **Access paths** (`Access`): a full scan (`SeqScan`) or a range of the primary key tree or of a secondary index (`IndexScan`). Equalities on a leading prefix of the index columns plus one range on the next column become the scan bounds. The whole `WHERE` is applied again above every index scan, so bounds only have to select a superset of the answer. `OR` and expressions such as `id + 0 = 1` use a full scan.
 - **Cost model**: 3 per tree descent, 1 per row read, and 3 more per row fetched through a secondary index. The cheapest path wins.
-- **Statistics**: `ANALYZE [table]` counts rows, distinct values and NULLs per column and stores them in the catalog tree, so they survive a restart. Without it the planner assumes 1000 rows and `rows / 10` distinct values. Statistics are not refreshed automatically; run `ANALYZE` after bulk changes.
-- **Joins**: for up to four tables joined only with inner joins, dynamic programming over left-deep orders picks the cheapest, using an index on the inner table (index nested-loop join) when one fits. Other queries join in the written order.
+- **Statistics**: `ANALYZE [table]` counts rows, distinct values and NULLs per column, builds an equi-depth histogram (32 buckets, from a sample of up to 4,096 values) of every INT, DOUBLE and TEXT column, and stores it all in the catalog tree, so it survives a restart. Histograms size ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`) for both scans and index slices; on a column where 95 % of the values are below 100, `v > 1000` is estimated at about 5 % of the rows instead of the default third, which is what makes the index win. Without `ANALYZE` the planner assumes 1000 rows and `rows / 10` distinct values. Statistics are not refreshed automatically; run `ANALYZE` after bulk changes.
+- **Parameters**: a plan is made for every execution, so the values of `?` are known and are used for the estimates like literals. `EXPLAIN` still prints `?1`, and `EXPLAIN` without values uses the default guesses.
+- **Join algorithms**: for every join the cheapest of three is chosen. *Nested loops* scan the right input again for every left row. An *index nested-loop join* looks the right table up in an index with a value from the left row, which is best when few left rows remain. A *hash join* reads the right input once into an in-memory table keyed by the columns of the join's equalities (`a.x = b.y`, also expressions, several keys, `INT` against `DOUBLE`) and probes it with every left row; any other condition of the join is checked on each candidate pair. It handles inner and left joins, and a NULL key never matches. The hash table is not spilled to disk, so the planner does not consider a hash join whose input it estimates at more than 1,000,000 rows. Sort-merge join is not implemented.
+- **Join order**: for up to four tables joined only with inner joins, dynamic programming over left-deep orders picks the cheapest, which also picks the smaller input as the hashed side. Other queries join in the written order.
 
-The acceptance tests are `PlannerTest` (plan choice for indexed and non-indexed predicates, joins, `ANALYZE`), the differential test against SQLite, which now exercises index scans, and `IndexSpeedupTest`, where point lookups and ranges ran 24 to 50 times faster with an index (the test requires 10 times).
+The acceptance tests are `PlannerTest` and `HashJoinTest` (plan choice for indexed and non-indexed predicates, skewed data, parameters, joins, `ANALYZE`; hash joins agree with forced nested loops on random data with NULLs, duplicates, mixed number types, residual conditions and left joins), `HistogramTest` (accuracy on uniform and skewed data, storage format), the differential test against SQLite, which exercises index scans and hash joins, and `IndexSpeedupTest`, where point lookups and ranges ran 24 to 50 times faster with an index (the test requires 10 times). Making a hash join treat NULL keys as equal is caught by the differential test on its first workload.
 
 ### Transactions and recovery
 Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: queries run in parallel, a writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive, so readers never see uncommitted rows.
@@ -192,29 +194,32 @@ log file       tinybase.tbdb-wal  header | record* where record = length, crc32c
 The acceptance test (`CrashRecoveryTest` in `tinybase-it`) starts a child JVM that commits random transactions (inserts, deletes, transfers, large values, rollbacks), kills it without warning after a random time, reopens the same file and checks that every acknowledged transaction is there, at most one more is, and that all tables equal a model that applied exactly those transactions. It repeats this 100 times on one file, so each round recovers from the previous kill; in 150 rounds with different seeds, 89 kills left log records to replay and the result was always correct. `TransactionTest` covers the storage layer with random B+tree operations, rollbacks and simulated crashes, torn log tails and damaged records.
 
 ## Benchmarks
-TinyBase and SQLite (through `sqlite-jdbc` 3.47.1.0, in WAL mode with `synchronous = FULL`, so that both force their log at every commit) run the same schema, data and queries through the same adapter. The macro benchmark checks that both return identical answers before it prints anything. The tables are the output of the commands below on one machine (Intel Core Ultra 5 125H, 32 GB, SSD, Windows 11, JDK 23), a single run each, so treat differences under about 20 % as noise.
+TinyBase and SQLite (through `sqlite-jdbc` 3.47.1.0, in WAL mode with `synchronous = FULL`, so that both force their log at every commit) run the same schema, data and queries through the same adapter, and both run `ANALYZE` after loading. The macro benchmark checks that both return identical answers before it prints anything. The tables are the output of the commands below on one machine (Intel Core Ultra 5 125H, 32 GB, SSD, Windows 11, JDK 23), a single run each, so treat differences under about 20 % as noise.
 
 **Macro benchmark** (`Macro`): 1,000,000 rows of `item(id, cat, cust, price, name)` with ids in increasing order, 10,000 `customer` rows, and the join groups 20,000 items by customer region.
 
 | Benchmark (1,000,000 rows) | TinyBase | SQLite | TinyBase speed vs SQLite |
 |---|---:|---:|---:|
-| Insert, batches of 5,000 rows per transaction | 380,118 rows/s | 99,908 rows/s | 3.80x |
-| Point lookups by primary key (200,000) | 42,809 ops/s | 36,378 ops/s | 1.18x |
-| Range scans of 100 rows (5,000) | 930,735 rows/s | 901,345 rows/s | 1.03x |
-| Join with GROUP BY over 20,000 item rows (20 runs) | 50.4 ms/run | 13.2 ms/run | 0.26x |
+| Insert, batches of 5,000 rows per transaction | 213,832 rows/s | 98,047 rows/s | 2.18x |
+| Point lookups by primary key (200,000) | 43,970 ops/s | 33,652 ops/s | 1.31x |
+| Range scans of 100 rows (5,000) | 888,376 rows/s | 637,360 rows/s | 1.39x |
+| Join with GROUP BY over 20,000 item rows (20 runs) | 32.2 ms/run | 15.8 ms/run | 0.49x |
 | Size on disk | 123 MiB | 47 MiB | |
 
 **JMH** (`QueryBenchmark`, 100,000 rows, 3 warm-up and 5 measured iterations of 1 s, one fork), average time per call, lower is better:
 
 | Query | TinyBase | SQLite |
 |---|---:|---:|
-| Point lookup by primary key | 11.8 ± 2.2 µs | 17.6 ± 1.9 µs |
-| Range scan of 100 rows | 62 ± 2 µs | 115 ± 67 µs |
-| Join with GROUP BY over 1,000 rows | 1,771 ± 172 µs | 702 ± 172 µs |
+| Point lookup by primary key | 14.0 ± 1.8 µs | 20.4 ± 2.7 µs |
+| Range scan of 100 rows | 74 ± 11 µs | 134 ± 29 µs |
+| Join with GROUP BY over 1,000 rows | 1,939 ± 200 µs | 873 ± 53 µs |
+| Join with GROUP BY over 20,000 rows | 20,743 ± 3,044 µs | 15,843 ± 1,004 µs |
+
+**What the hash join and the histograms changed.** Before them (milestone 7) the join over 20,000 rows ran as an index nested-loop join and took 50.4 ms per run in the macro benchmark, 0.26 times SQLite's speed. Now the planner reads the 10,000 customers once into a hash table, and the same join takes 32.2 ms (27.6 ms in an earlier run), 0.49 times SQLite's speed; in JMH it is 0.76 times. The join over 1,000 rows is still an index join, because 1,000 lookups cost less than hashing 10,000 rows. This depends on the planner knowing the values of the `BETWEEN ? AND ?` limits: when it did not, it guessed a quarter of the table, chose the hash join for the 1,000-row case too and made it nearly twice as slow (3.3 ms instead of 1.8 ms), which is why parameter values are now passed to the planner.
 
 How to read this:
-- TinyBase wins where its work is simple: appending in key order, and single-table lookups on a primary key. SQLite is faster at the join with aggregation (about 2.5 to 4 times). TinyBase runs an index nested-loop join there and has not been profiled for it; hash join is a stretch goal.
-- The insert result is not a general claim that TinyBase writes faster than SQLite. The keys arrive in order, which is the best case for a B+tree, SQLite is driven through JDBC one `setObject` call per value, and TinyBase uses 2.6 times the disk space (not investigated; B+tree pages split at the byte midpoint are not full).
+- TinyBase wins where its work is simple: appending in key order, and single-table lookups and short ranges on a primary key. SQLite is still 1.3 to 2.2 times as fast at joins with aggregation; TinyBase has not been profiled for that.
+- The insert result is not a general claim that TinyBase writes faster than SQLite. The keys arrive in order, which is the best case for a B+tree, SQLite is driven through JDBC one `setObject` call per value, and TinyBase uses 2.6 times the disk space (not investigated; B+tree pages split at the byte midpoint are not full). The insert code did not change between three runs, and they measured 380,000, 229,000 and 214,000 rows per second, so this row is the noisiest.
 - The 4 MiB buffer pool of TinyBase and the 2 MiB default cache of SQLite are both much smaller than the data, so lookups mostly read through the operating system's file cache.
 - The macro numbers include JIT warm-up. A smaller run (50,000 rows, 20,000 lookups) showed TinyBase at 0.35 times SQLite's point-lookup speed, so use the JMH table for per-query latency.
 

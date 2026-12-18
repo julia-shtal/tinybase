@@ -144,14 +144,19 @@ final class PersistentCatalog implements Catalog {
     table.tree.destroy();
   }
 
-  /** Counts rows and distinct values of every column of {@code table} and stores the result. */
+  /**
+   * Counts rows, distinct values and NULLs of every column of {@code table}, builds histograms from
+   * a sample of the values, and stores the result.
+   */
   void analyze(TableInfo table) {
     int columns = table.types.size();
     long rows = 0;
     long[] nulls = new long[columns];
     List<Set<Object>> seen = new ArrayList<>();
+    List<Histogram.Sampler> samplers = new ArrayList<>();
     for (int i = 0; i < columns; i++) {
       seen.add(new HashSet<>());
+      samplers.add(table.types.get(i) == SqlType.BOOL ? null : new Histogram.Sampler(i));
     }
     BTreeCursor cursor = table.scan();
     while (cursor.next()) {
@@ -162,41 +167,29 @@ final class PersistentCatalog implements Catalog {
           nulls[i]++;
         } else {
           seen.get(i).add(row[i]);
+          if (samplers.get(i) != null) {
+            samplers.get(i).add(row[i]);
+          }
         }
       }
     }
     List<Long> distinct = new ArrayList<>();
     List<Long> nullCounts = new ArrayList<>();
+    List<Histogram> histograms = new ArrayList<>();
     for (int i = 0; i < columns; i++) {
       distinct.add((long) seen.get(i).size());
       nullCounts.add(nulls[i]);
+      histograms.add(samplers.get(i) == null ? null : samplers.get(i).build());
     }
-    TableStats stats = new TableStats(rows, distinct, nullCounts);
+    TableStats stats = new TableStats(rows, distinct, nullCounts, histograms);
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (DataOutputStream out = new DataOutputStream(bytes)) {
-      out.writeLong(stats.rows());
-      out.writeInt(columns);
-      for (int i = 0; i < columns; i++) {
-        out.writeLong(stats.distinct().get(i));
-        out.writeLong(stats.nulls().get(i));
-      }
+      stats.writeTo(out);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
     tree.put(key(STATS_PREFIX, table.schema.name()), bytes.toByteArray());
     table.stats = stats;
-  }
-
-  private static TableStats readStats(DataInputStream in) throws IOException {
-    long rows = in.readLong();
-    int columns = in.readInt();
-    List<Long> distinct = new ArrayList<>();
-    List<Long> nulls = new ArrayList<>();
-    for (int i = 0; i < columns; i++) {
-      distinct.add(in.readLong());
-      nulls.add(in.readLong());
-    }
-    return new TableStats(rows, distinct, nulls);
   }
 
   private void addIndex(TableInfo table, IndexSchema schema) {
@@ -218,7 +211,8 @@ final class PersistentCatalog implements Catalog {
           int root = in.readInt();
           tables.put(schema.name(), new TableInfo(schema, BTree.open(pool, root)));
         } else if (key[0] == STATS_PREFIX) {
-          statistics.put(new String(key, 1, key.length - 1, StandardCharsets.UTF_8), readStats(in));
+          statistics.put(
+              new String(key, 1, key.length - 1, StandardCharsets.UTF_8), TableStats.readFrom(in));
         } else {
           IndexSchema schema = readIndex(in);
           pending.add(new IndexEntry(schema, in.readInt()));

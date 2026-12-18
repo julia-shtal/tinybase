@@ -14,6 +14,7 @@ class WorkloadTest {
 
   private long[] answers(Db db) {
     Workload.load(db, ROWS);
+    Workload.analyze(db);
     long count = db.prepare("SELECT COUNT(*) FROM item").run();
     long point = db.prepare(Workload.POINT).run(1234L);
     long range = db.prepare(Workload.RANGE).run(100L, 199L);
