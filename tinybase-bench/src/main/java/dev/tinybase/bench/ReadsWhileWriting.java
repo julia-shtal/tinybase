@@ -8,7 +8,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -20,8 +20,6 @@ import java.util.concurrent.atomic.AtomicLong;
  * [--readers N] [--seconds N]}. The output is a Markdown table.
  */
 public final class ReadsWhileWriting {
-
-  private static final long SEED = 42;
 
   private ReadsWhileWriting() {}
 
@@ -56,13 +54,11 @@ public final class ReadsWhileWriting {
       double reads = lookupsPerSecond(db, rows, readers, seconds, true);
       System.out.printf(
           Locale.ROOT,
-          """
-          | Benchmark (%,d rows, %d s) | Result |
-          |---|---:|
-          | Point lookups, 1 reader, no writer | %,.0f reads/s |
-          | Point lookups, %d readers, 1 writer | %,.0f reads/s |
-          | Commits by the writer meanwhile | %,.0f commits/s |
-          %n""",
+          "| Benchmark (%,d rows, %d s) | Result |%n"
+              + "|---|---:|%n"
+              + "| Point lookups, 1 reader, no writer | %,.0f reads/s |%n"
+              + "| Point lookups, %d readers, 1 writer | %,.0f reads/s |%n"
+              + "| Commits by the writer meanwhile | %,.0f commits/s |%n",
           rows,
           seconds,
           alone,
@@ -82,16 +78,15 @@ public final class ReadsWhileWriting {
     List<Thread> threads = new ArrayList<>();
     List<Throwable> failures = java.util.Collections.synchronizedList(new ArrayList<>());
     for (int r = 0; r < readers; r++) {
-      long seed = SEED + r;
       threads.add(
           new Thread(
               () -> {
                 try {
                   PreparedStatement point = db.prepare(Workload.POINT);
-                  Random random = new Random(seed);
                   long count = 0;
                   while (!stop.get()) {
-                    Result result = point.execute((long) random.nextInt((int) rows));
+                    Result result =
+                        point.execute((long) ThreadLocalRandom.current().nextInt((int) rows));
                     if (result.rows().size() != 1) {
                       throw new IllegalStateException("lookup found " + result.rows().size());
                     }
@@ -110,10 +105,9 @@ public final class ReadsWhileWriting {
                 try {
                   PreparedStatement update =
                       db.prepare("UPDATE item SET price = price + 0.25 WHERE id = ?");
-                  Random random = new Random(SEED - 1);
                   long count = 0;
                   while (!stop.get()) {
-                    update.execute((long) random.nextInt((int) rows));
+                    update.execute((long) ThreadLocalRandom.current().nextInt((int) rows));
                     count++;
                   }
                   commits.addAndGet(count);
