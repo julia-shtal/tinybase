@@ -51,6 +51,7 @@ public final class BufferPool implements PageReader {
   private final ByteBuffer scratch = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
   private Wal wal;
   private long checkpointBytes = Long.MAX_VALUE;
+  private long maxVersionBytes = 64L << 20;
   private boolean inTransaction;
   private int clockHand;
   private long hits;
@@ -178,6 +179,10 @@ public final class BufferPool implements PageReader {
     }
     changed.sort((a, b) -> Integer.compare(a.pageId, b.pageId));
     boolean keepVersions = !openSnapshots.isEmpty();
+    if (keepVersions
+        && versions.bytes() + (long) changed.size() * PageLayout.PAGE_SIZE > maxVersionBytes) {
+      throw new VersionStoreFullException(maxVersionBytes);
+    }
     List<byte[]> before = new ArrayList<>();
     long lsn = wal.nextLsn();
     for (Frame frame : changed) {
@@ -205,6 +210,11 @@ public final class BufferPool implements PageReader {
     if (wal.size() > checkpointBytes) {
       checkpoint();
     }
+  }
+
+  /** Limits the memory used for old page versions; a commit that would exceed it fails. */
+  public synchronized void setMaxVersionBytes(long limit) {
+    this.maxVersionBytes = limit;
   }
 
   /** Takes a snapshot of the committed state; close it when done. */

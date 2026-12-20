@@ -144,4 +144,22 @@ class SnapshotTest {
     snapshot.close();
     assertThat(pool.openSnapshotCount()).isZero();
   }
+
+  @Test
+  void commitFailsWhenOldVersionsWouldExceedTheLimit() {
+    pool.setMaxVersionBytes(PageLayout.PAGE_SIZE);
+    int a = newCommittedPage((byte) 1);
+    int b = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      pool.begin();
+      write(a, (byte) 2);
+      write(b, (byte) 2);
+
+      assertThatThrownBy(pool::commit).isInstanceOf(VersionStoreFullException.class);
+      pool.rollback();
+
+      assertThat(read(snapshot, a)).isEqualTo((byte) 1);
+      assertThat(read(pool, a)).isEqualTo((byte) 1);
+    }
+  }
 }
