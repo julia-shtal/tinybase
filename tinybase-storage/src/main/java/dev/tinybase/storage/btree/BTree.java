@@ -3,6 +3,7 @@ package dev.tinybase.storage.btree;
 import dev.tinybase.storage.BufferPool;
 import dev.tinybase.storage.CorruptPageException;
 import dev.tinybase.storage.PageLayout;
+import dev.tinybase.storage.PageReader;
 import dev.tinybase.storage.PageType;
 import dev.tinybase.storage.PinnedPage;
 import java.util.ArrayList;
@@ -48,11 +49,13 @@ public final class BTree {
   private static final int MIN_FILL = Node.CAPACITY / 4;
 
   private final BufferPool pool;
+  private final PageReader reader;
   private final int rootPageId;
   private long modCount;
 
-  private BTree(BufferPool pool, int rootPageId) {
+  private BTree(BufferPool pool, PageReader reader, int rootPageId) {
     this.pool = pool;
+    this.reader = reader;
     this.rootPageId = rootPageId;
   }
 
@@ -61,19 +64,39 @@ public final class BTree {
     try (PinnedPage page = pool.allocate(PageType.BTREE_LEAF)) {
       new Node(page.buffer()).format(PageType.BTREE_LEAF);
       page.markDirty();
-      return new BTree(pool, page.pageId());
+      return new BTree(pool, pool, page.pageId());
     }
   }
 
   /** Opens the tree whose root is {@code rootPageId}. */
   public static BTree open(BufferPool pool, int rootPageId) {
-    try (PinnedPage page = pool.fetch(rootPageId)) {
+    verifyRoot(pool, rootPageId);
+    return new BTree(pool, pool, rootPageId);
+  }
+
+  /**
+   * Opens the tree whose root is {@code rootPageId} for reading only, through {@code reader}, which
+   * is usually a {@link dev.tinybase.storage.Snapshot}. Writing to the result throws {@link
+   * IllegalStateException}.
+   */
+  public static BTree openAt(PageReader reader, int rootPageId) {
+    verifyRoot(reader, rootPageId);
+    return new BTree(null, reader, rootPageId);
+  }
+
+  private static void verifyRoot(PageReader reader, int rootPageId) {
+    try (PinnedPage page = reader.fetch(rootPageId)) {
       PageType type = PageLayout.type(page.buffer());
       if (type != PageType.BTREE_LEAF && type != PageType.BTREE_INTERIOR) {
         throw new CorruptPageException(rootPageId, "not a B+tree page: " + type);
       }
     }
-    return new BTree(pool, rootPageId);
+  }
+
+  private void requireWritable() {
+    if (pool == null) {
+      throw new IllegalStateException("this tree is a read-only snapshot");
+    }
   }
 
   public int rootPageId() {
@@ -85,7 +108,7 @@ public final class BTree {
     checkKey(key);
     int pageId = rootPageId;
     while (true) {
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         Node node = new Node(page.buffer());
         if (node.isLeaf()) {
           int pos = node.search(key);
@@ -102,6 +125,7 @@ public final class BTree {
    * @return true if the key was new, false if it replaced a value
    */
   public boolean put(byte[] key, byte[] value) {
+    requireWritable();
     checkKey(key);
     Objects.requireNonNull(value, "value");
     Put op = new Put(key, leafCell(key, value));
@@ -119,6 +143,7 @@ public final class BTree {
    * @return true if the key was present
    */
   public boolean delete(byte[] key) {
+    requireWritable();
     checkKey(key);
     Delete op = new Delete(key);
     Split split = remove(rootPageId, op);
@@ -149,7 +174,7 @@ public final class BTree {
   public Optional<byte[]> lastKey() {
     int pageId = rootPageId;
     while (true) {
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         Node node = new Node(page.buffer());
         if (node.isLeaf()) {
           return node.count() == 0 ? Optional.empty() : Optional.of(node.key(node.count() - 1));
@@ -164,13 +189,14 @@ public final class BTree {
    * tree must not be used afterwards.
    */
   public void destroy() {
+    requireWritable();
     modCount++;
     release(rootPageId);
   }
 
   private void release(int pageId) {
     List<Integer> children = new ArrayList<>();
-    try (PinnedPage page = pool.fetch(pageId)) {
+    try (PinnedPage page = reader.fetch(pageId)) {
       Node node = new Node(page.buffer());
       if (node.isLeaf()) {
         for (int i = 0; i < node.count(); i++) {
@@ -197,14 +223,14 @@ public final class BTree {
   }
 
   PinnedPage fetch(int pageId) {
-    return pool.fetch(pageId);
+    return reader.fetch(pageId);
   }
 
   byte[] readValue(Node leaf, int pos) {
     if (!leaf.isOverflow(pos)) {
       return leaf.inlineValue(pos);
     }
-    return Overflow.read(pool, leaf.overflowHead(pos), leaf.valueLength(pos));
+    return Overflow.read(reader, leaf.overflowHead(pos), leaf.valueLength(pos));
   }
 
   /**
@@ -217,7 +243,7 @@ public final class BTree {
   int[] locate(byte[] key, boolean inclusive) {
     int pageId = rootPageId;
     while (true) {
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         Node node = new Node(page.buffer());
         if (node.isLeaf()) {
           int index = key == null ? 0 : node.lowerBound(key);
@@ -255,7 +281,7 @@ public final class BTree {
   }
 
   private Split insert(int pageId, Put op) {
-    try (PinnedPage page = pool.fetch(pageId)) {
+    try (PinnedPage page = reader.fetch(pageId)) {
       Node node = new Node(page.buffer());
       if (node.isLeaf()) {
         return insertIntoLeaf(page, node, op);
@@ -330,7 +356,7 @@ public final class BTree {
 
   /** The root split: move its left half to a new page and make the root point at both halves. */
   private void growRoot(Split split) {
-    try (PinnedPage root = pool.fetch(rootPageId);
+    try (PinnedPage root = reader.fetch(rootPageId);
         PinnedPage left = pool.allocate(PageType.BTREE_LEAF)) {
       left.buffer().put(0, root.buffer(), 0, PageLayout.PAGE_SIZE);
       Node node = new Node(root.buffer());
@@ -354,7 +380,7 @@ public final class BTree {
   }
 
   private Split remove(int pageId, Delete op) {
-    try (PinnedPage page = pool.fetch(pageId)) {
+    try (PinnedPage page = reader.fetch(pageId)) {
       Node node = new Node(page.buffer());
       if (node.isLeaf()) {
         removeFromLeaf(page, node, op);
@@ -388,7 +414,7 @@ public final class BTree {
   }
 
   private boolean isUnderfull(int pageId) {
-    try (PinnedPage page = pool.fetch(pageId)) {
+    try (PinnedPage page = reader.fetch(pageId)) {
       return new Node(page.buffer()).usedBytes() < MIN_FILL;
     }
   }
@@ -406,8 +432,8 @@ public final class BTree {
     byte[] separator = parent.key(leftIndex);
     byte[] newSeparator = null;
     boolean merged;
-    try (PinnedPage leftPage = pool.fetch(leftId);
-        PinnedPage rightPage = pool.fetch(rightId)) {
+    try (PinnedPage leftPage = reader.fetch(leftId);
+        PinnedPage rightPage = reader.fetch(rightId)) {
       Node left = new Node(leftPage.buffer());
       Node right = new Node(rightPage.buffer());
       boolean leaf = left.isLeaf();
@@ -451,13 +477,13 @@ public final class BTree {
   private void collapseRoot() {
     while (true) {
       int childId;
-      try (PinnedPage root = pool.fetch(rootPageId)) {
+      try (PinnedPage root = reader.fetch(rootPageId)) {
         Node node = new Node(root.buffer());
         if (node.isLeaf() || node.count() > 0) {
           return;
         }
         childId = node.link();
-        try (PinnedPage child = pool.fetch(childId)) {
+        try (PinnedPage child = reader.fetch(childId)) {
           root.buffer().put(0, child.buffer(), 0, PageLayout.PAGE_SIZE);
         }
         root.markDirty();
@@ -508,7 +534,7 @@ public final class BTree {
       if (!seen.add(pageId)) {
         throw corrupt(pageId, "page is reachable twice");
       }
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         PageType type = PageLayout.type(page.buffer());
         if (type != PageType.BTREE_LEAF && type != PageType.BTREE_INTERIOR) {
           throw corrupt(pageId, "unexpected page type " + type);
@@ -552,7 +578,7 @@ public final class BTree {
           if (length <= MAX_INLINE_VALUE) {
             throw corrupt(pageId, "cell " + i + " is in overflow but only " + length + " bytes");
           }
-          for (int id : Overflow.pages(pool, node.overflowHead(i), length)) {
+          for (int id : Overflow.pages(reader, node.overflowHead(i), length)) {
             if (!seen.add(id)) {
               throw corrupt(id, "overflow page is reachable twice");
             }
@@ -567,7 +593,7 @@ public final class BTree {
     void checkLeafChain() {
       for (int i = 0; i < leaves.size(); i++) {
         int expected = i + 1 < leaves.size() ? leaves.get(i + 1) : 0;
-        try (PinnedPage page = pool.fetch(leaves.get(i))) {
+        try (PinnedPage page = reader.fetch(leaves.get(i))) {
           int actual = new Node(page.buffer()).link();
           if (actual != expected) {
             throw corrupt(

@@ -40,7 +40,7 @@ import java.util.Map;
  * <p>Without a WAL the pool behaves like a plain cache and every change is immediately eligible for
  * write-back.
  */
-public final class BufferPool {
+public final class BufferPool implements PageReader {
 
   private static final int DIFF_MERGE_GAP = 16;
 
@@ -80,6 +80,7 @@ public final class BufferPool {
   }
 
   /** Pins page {@code pageId}, reading it from disk if it is not cached. */
+  @Override
   public synchronized PinnedPage fetch(int pageId) {
     if (pageId <= 0) {
       throw new IllegalArgumentException("page id " + pageId + " is not a data page");
