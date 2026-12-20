@@ -241,6 +241,11 @@ public final class BufferPool implements PageReader {
    * A private copy of the page as of {@code snapshot}: an old version if a later commit replaced
    * the page, else the committed content, which is the file's when the open transaction holds the
    * page in a changed frame (the pool never overwrites the file with uncommitted data).
+   *
+   * <p>A frame the open transaction has pinned is read from the file too: the writer changes a
+   * pinned buffer without the pool's monitor and marks it dirty only afterwards, so the frame may
+   * hold uncommitted, half-written bytes. Pinning it inside the transaction wrote any earlier
+   * committed change to the file ({@link #beforeWrite}), so the file has the committed content.
    */
   synchronized PinnedPage fetchAt(Snapshot snapshot, int pageId) {
     if (pageId <= 0) {
@@ -257,7 +262,7 @@ public final class BufferPool implements PageReader {
       } else {
         hits++;
       }
-      if (frame.txnDirty) {
+      if (frame.txnDirty || (inTransaction && frame.pinCount > 0)) {
         pager.readPage(pageId, copy);
       } else {
         copy.put(0, frame.buffer, 0, PageLayout.PAGE_SIZE);

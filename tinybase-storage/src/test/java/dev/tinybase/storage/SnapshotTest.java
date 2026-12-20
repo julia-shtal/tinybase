@@ -98,6 +98,25 @@ class SnapshotTest {
   }
 
   @Test
+  void snapshotNeverSeesAPageTheWriterIsChangingBeforeItIsMarkedDirty() {
+    int page = newCommittedPage((byte) 1);
+    pool.begin();
+    write(page, (byte) 2);
+    pool.commit();
+    pool.begin();
+    try (PinnedPage p = pool.fetch(page);
+        Snapshot snapshot = pool.openSnapshot()) {
+      p.buffer().put(OFFSET, (byte) 3);
+
+      assertThat(read(snapshot, page)).isEqualTo((byte) 2);
+
+      p.markDirty();
+      assertThat(read(snapshot, page)).isEqualTo((byte) 2);
+    }
+    pool.rollback();
+  }
+
+  @Test
   void snapshotSeesTheOldestVersionAcrossSeveralCommits() {
     int page = newCommittedPage((byte) 1);
     try (Snapshot snapshot = pool.openSnapshot()) {
