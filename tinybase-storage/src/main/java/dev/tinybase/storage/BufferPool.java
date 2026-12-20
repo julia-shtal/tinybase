@@ -258,7 +258,14 @@ public final class BufferPool implements PageReader {
     } else {
       Frame frame = pageTable.get(pageId);
       if (frame == null) {
-        frame = loadFrame(pageId);
+        try {
+          frame = loadFrame(pageId);
+        } catch (BufferPoolExhaustedException e) {
+          // A reader must not fail because the writer holds every frame. A page that is not in
+          // the pool has its committed content in the file.
+          pager.readPage(pageId, copy);
+          return new PinnedPage(this, null, pageId, copy);
+        }
       } else {
         hits++;
       }

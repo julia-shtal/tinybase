@@ -117,6 +117,33 @@ class SnapshotTest {
   }
 
   @Test
+  void snapshotReadsAPageFromTheFileWhenEveryFrameIsTakenByTheWriter() {
+    int[] pages = new int[40];
+    for (int i = 0; i < pages.length; i++) {
+      pages[i] = newCommittedPage((byte) (i + 1));
+    }
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      pool.begin();
+      assertThatThrownBy(
+              () -> {
+                for (int i = 0; i < 100; i++) {
+                  try (PinnedPage p = pool.allocate(PageType.BTREE_LEAF)) {
+                    p.buffer().put(OFFSET, (byte) 99);
+                    p.markDirty();
+                  }
+                }
+              })
+          .isInstanceOf(BufferPoolExhaustedException.class);
+
+      // every frame now holds a page the open transaction changed, so the first page is not cached
+      assertThat(read(snapshot, pages[0])).isEqualTo((byte) 1);
+      assertThat(read(snapshot, pages[39])).isEqualTo((byte) 40);
+
+      pool.rollback();
+    }
+  }
+
+  @Test
   void snapshotSeesTheOldestVersionAcrossSeveralCommits() {
     int page = newCommittedPage((byte) 1);
     try (Snapshot snapshot = pool.openSnapshot()) {
