@@ -35,6 +35,7 @@ final class TinyConnection extends ConnectionBase {
   private final Database database;
   private final int id = IDS.incrementAndGet();
   private boolean autoCommit = true;
+  private int isolation = TRANSACTION_READ_COMMITTED;
   private boolean closed;
   private ExecutorService worker;
 
@@ -298,15 +299,17 @@ final class TinyConnection extends ConnectionBase {
   @Override
   public void setTransactionIsolation(int level) throws SQLException {
     checkOpen();
-    if (level != TRANSACTION_SERIALIZABLE) {
-      throw new SQLFeatureNotSupportedException("only TRANSACTION_SERIALIZABLE is supported");
+    if (level != TRANSACTION_READ_COMMITTED && level != TRANSACTION_SERIALIZABLE) {
+      throw new SQLFeatureNotSupportedException(
+          "only TRANSACTION_READ_COMMITTED and TRANSACTION_SERIALIZABLE are supported");
     }
+    isolation = level;
   }
 
   @Override
   public int getTransactionIsolation() throws SQLException {
     checkOpen();
-    return TRANSACTION_SERIALIZABLE;
+    return isolation;
   }
 
   @Override

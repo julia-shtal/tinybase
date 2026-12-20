@@ -77,7 +77,7 @@ The acceptance test (`DifferentialTest` in `tinybase-it`) generates random schem
 The acceptance tests are `PlannerTest` and `HashJoinTest` (plan choice for indexed and non-indexed predicates, skewed data, parameters, joins, `ANALYZE`; hash joins agree with forced nested loops on random data with NULLs, duplicates, mixed number types, residual conditions and left joins), `HistogramTest` (accuracy on uniform and skewed data, storage format), the differential test against SQLite, which exercises index scans and hash joins, and `IndexSpeedupTest`, where point lookups and ranges ran 24 to 50 times faster with an index (the test requires 10 times). Making a hash join treat NULL keys as equal is caught by the differential test on its first workload.
 
 ## Transactions and recovery
-Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: queries run in parallel, a writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive, so readers never see uncommitted rows.
+Every statement is its own transaction unless you `BEGIN`; `execute` returns only after the commit is on disk, and a failed statement leaves nothing behind. `Engine` is safe to share between threads: a query runs on a snapshot of the last commit and takes no lock, so it never waits for a writer and never sees uncommitted rows or a commit that happens while it runs. A writer (and a transaction, from `BEGIN` to `COMMIT`) is exclusive: there is one writer at a time, and the thread that has a transaction open reads its own changes. See "Snapshot reads" in architecture.md.
 
 ```
 database file  tinybase.tbdb      pages, checksummed, written lazily

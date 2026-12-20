@@ -1,6 +1,7 @@
 package dev.tinybase.storage.btree;
 
 import dev.tinybase.storage.PinnedPage;
+import java.nio.ByteBuffer;
 
 /**
  * Forward scan over a key range, in key order.
@@ -29,6 +30,9 @@ public final class BTreeCursor {
   private byte[] key;
   private byte[] value;
 
+  /** The snapshot copy of leaf {@code leafId}, or null; see {@link #next()}. */
+  private ByteBuffer keptLeaf;
+
   BTreeCursor(BTree tree, byte[] from, byte[] to) {
     this.tree = tree;
     this.from = from;
@@ -46,11 +50,24 @@ public final class BTreeCursor {
       index = position[1];
       seenModCount = tree.modCount();
       started = true;
+      keptLeaf = null;
     }
     while (true) {
       int nextLeaf;
-      try (PinnedPage page = tree.fetch(leafId)) {
-        Node node = new Node(page.buffer());
+      // A pool page is pinned only while this call reads it, so the cursor holds no pin between
+      // calls. A snapshot page is a copy that never changes: it is kept until the cursor moves to
+      // the next leaf instead of being fetched again for every entry.
+      PinnedPage page = keptLeaf == null ? tree.fetch(leafId) : null;
+      try {
+        Node node;
+        if (page == null) {
+          node = new Node(keptLeaf);
+        } else {
+          node = new Node(page.buffer());
+          if (page.isSnapshotCopy()) {
+            keptLeaf = page.buffer();
+          }
+        }
         if (index < node.count()) {
           if (to != null && node.compare(index, to) >= 0) {
             return finish();
@@ -61,7 +78,12 @@ public final class BTreeCursor {
           return true;
         }
         nextLeaf = node.link();
+      } finally {
+        if (page != null) {
+          page.close();
+        }
       }
+      keptLeaf = null;
       if (nextLeaf == 0) {
         return finish();
       }

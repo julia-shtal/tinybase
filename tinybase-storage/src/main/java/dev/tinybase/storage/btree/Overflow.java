@@ -3,6 +3,7 @@ package dev.tinybase.storage.btree;
 import dev.tinybase.storage.BufferPool;
 import dev.tinybase.storage.CorruptPageException;
 import dev.tinybase.storage.PageLayout;
+import dev.tinybase.storage.PageReader;
 import dev.tinybase.storage.PageType;
 import dev.tinybase.storage.PinnedPage;
 import java.nio.ByteBuffer;
@@ -37,14 +38,14 @@ final class Overflow {
     return next;
   }
 
-  static byte[] read(BufferPool pool, int head, int length) {
+  static byte[] read(PageReader reader, int head, int length) {
     byte[] value = new byte[length];
     int pageId = head;
     for (int copied = 0; copied < length; copied += CHUNK) {
       if (pageId == 0) {
         throw new CorruptPageException(head, "overflow chain ends before " + length + " bytes");
       }
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         requireOverflow(page);
         page.buffer().get(DATA, value, copied, Math.min(CHUNK, length - copied));
         pageId = page.buffer().getInt(NEXT);
@@ -68,7 +69,7 @@ final class Overflow {
   }
 
   /** Walks the chain without copying data and returns its page ids in order. */
-  static int[] pages(BufferPool pool, int head, int length) {
+  static int[] pages(PageReader reader, int head, int length) {
     int[] ids = new int[pagesFor(length)];
     int pageId = head;
     for (int i = 0; i < ids.length; i++) {
@@ -76,7 +77,7 @@ final class Overflow {
         throw new CorruptPageException(head, "overflow chain too short for " + length + " bytes");
       }
       ids[i] = pageId;
-      try (PinnedPage page = pool.fetch(pageId)) {
+      try (PinnedPage page = reader.fetch(pageId)) {
         requireOverflow(page);
         pageId = page.buffer().getInt(NEXT);
       }

@@ -6,7 +6,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -165,26 +164,19 @@ class TransactionEngineTest {
   }
 
   @Test
-  void otherThreadsWaitForTheWriterAndNeverSeeUncommittedRows() throws Exception {
+  void otherThreadsDoNotWaitForTheWriterAndNeverSeeUncommittedRows() throws Exception {
     engine.execute("CREATE TABLE t (a INT)");
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       engine.execute("BEGIN");
       engine.execute("INSERT INTO t VALUES (1), (2), (3)");
-      CountDownLatch started = new CountDownLatch(1);
-      Future<Long> reader =
-          executor.submit(
-              () -> {
-                started.countDown();
-                return count("t");
-              });
-      started.await();
-      Thread.sleep(150);
-      assertThat(reader.isDone()).isFalse();
+      Future<Long> reader = executor.submit(() -> count("t"));
+
+      assertThat(reader.get(5, TimeUnit.SECONDS)).isEqualTo(0L);
 
       engine.execute("COMMIT");
 
-      assertThat(reader.get(5, TimeUnit.SECONDS)).isEqualTo(3L);
+      assertThat(executor.submit(() -> count("t")).get(5, TimeUnit.SECONDS)).isEqualTo(3L);
     } finally {
       executor.shutdownNow();
     }

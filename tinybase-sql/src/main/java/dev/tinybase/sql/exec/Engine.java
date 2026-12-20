@@ -10,6 +10,7 @@ import dev.tinybase.sql.catalog.TableSchema;
 import dev.tinybase.sql.parser.Parser;
 import dev.tinybase.storage.BufferPool;
 import dev.tinybase.storage.Pager;
+import dev.tinybase.storage.Snapshot;
 import dev.tinybase.storage.StorageException;
 import dev.tinybase.storage.Wal;
 import java.nio.file.Path;
@@ -17,7 +18,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
  * Runs SQL against a database file: parse, bind against the persistent catalog, then execute.
@@ -29,10 +31,12 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * example because the transaction changed more pages than the buffer pool holds), which rolls the
  * whole transaction back.
  *
- * <p>Concurrency: many threads may share an engine. Queries run in parallel under a read lock;
- * writes take the write lock, and a transaction holds it from {@code BEGIN} to {@code COMMIT}, so
- * there is one writer at a time and readers never see uncommitted data. Transaction statements
- * belong to the thread that issued {@code BEGIN}.
+ * <p>Concurrency: many threads may share an engine. A query runs on a snapshot of the database
+ * taken when it starts: it takes no lock, never waits for a writer and never sees uncommitted data
+ * or a commit that happens while it runs. Writes and transactions are exclusive: they take the
+ * writer lock, and a transaction holds it from {@code BEGIN} to {@code COMMIT}, so there is one
+ * writer at a time. The thread with a transaction open reads the live state, so it sees its own
+ * changes. Transaction statements belong to the thread that issued {@code BEGIN}.
  */
 public final class Engine implements AutoCloseable {
 
@@ -63,9 +67,15 @@ public final class Engine implements AutoCloseable {
   private final PersistentCatalog catalog;
   private final Options options;
   private final Path tempDir;
-  private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
+  /** The writer lock; queries do not take it. */
+  private final ReentrantLock lock = new ReentrantLock();
+
+  /** Whether a transaction opened by BEGIN is running; guarded by {@code lock}. */
   private boolean explicitTransaction;
-  private boolean closed;
+
+  /** Set under {@code lock}; read without it by queries. */
+  private volatile boolean closed;
 
   private Engine(
       Pager pager, Wal wal, BufferPool pool, PersistentCatalog catalog, Options options) {
@@ -134,32 +144,37 @@ public final class Engine implements AutoCloseable {
 
   /** Writes all changed pages to the data file and empties the log. */
   public void checkpoint() {
-    lock.writeLock().lock();
+    lock.lock();
     try {
       if (explicitTransaction) {
         throw new SqlExecutionException("cannot checkpoint inside a transaction");
       }
       pool.checkpoint();
     } finally {
-      lock.writeLock().unlock();
+      lock.unlock();
     }
   }
 
-  /** Rolls back an open transaction, checkpoints and closes the files. */
+  /**
+   * Rolls back an open transaction, checkpoints and closes the files. If another thread has a
+   * transaction open, this waits until it ends. Queries must not run while the engine closes.
+   */
   @Override
   public void close() {
-    lock.writeLock().lock();
+    lock.lock();
     try {
       if (closed) {
         return;
       }
       closed = true;
       if (explicitTransaction) {
+        // Only the thread that issued BEGIN can get here with a transaction open (any other thread
+        // waits above until it ends), so it holds the lock twice: release the hold of BEGIN.
         explicitTransaction = false;
         try {
           abort();
         } finally {
-          lock.writeLock().unlock();
+          lock.unlock();
         }
       }
       try {
@@ -169,39 +184,27 @@ public final class Engine implements AutoCloseable {
         pager.close();
       }
     } finally {
-      lock.writeLock().unlock();
+      lock.unlock();
     }
   }
 
   /** The definitions of all tables, in creation order. */
   public List<TableSchema> tables() {
-    lock.readLock().lock();
-    try {
-      requireOpen();
-      return catalog.allTables().stream().map(t -> t.schema).toList();
-    } finally {
-      lock.readLock().unlock();
-    }
+    return read(view -> view.allTables().stream().map(t -> t.schema).toList());
   }
 
   /** The definitions of the indexes made with CREATE INDEX; UNIQUE constraints are in the table. */
   public List<IndexSchema> indexes() {
-    lock.readLock().lock();
-    try {
-      requireOpen();
-      return catalog.allIndexes();
-    } finally {
-      lock.readLock().unlock();
-    }
+    return read(PersistentCatalog::allIndexes);
   }
 
   /** Checks that every tree is well formed and every index matches its table; for tests. */
   public void verifyIntegrity() {
-    lock.readLock().lock();
+    lock.lock();
     try {
       IntegrityCheck.run(catalog);
     } finally {
-      lock.readLock().unlock();
+      lock.unlock();
     }
   }
 
@@ -230,41 +233,49 @@ public final class Engine implements AutoCloseable {
    * current catalog, so an unknown table fails here as it would when the statement runs.
    */
   public Result describe(Statement statement) {
-    lock.readLock().lock();
-    try {
-      requireOpen();
-      return switch (statement) {
-        case Statement.Select s -> {
-          BoundStatement.Select bound = (BoundStatement.Select) new Binder(catalog).bind(s);
-          yield Result.ofRows(
-              bound.outputs().stream().map(BoundStatement.Output::name).toList(),
-              bound.outputs().stream().map(o -> o.expr().type()).toList(),
-              List.of());
-        }
-        case Statement.Explain e -> {
-          new Binder(catalog).bind(e);
-          yield Result.ofRows(List.of("plan"), List.of(SqlType.TEXT), List.of());
-        }
-        default -> Result.ofCount(0);
-      };
-    } finally {
-      lock.readLock().unlock();
+    return read(
+        view ->
+            switch (statement) {
+              case Statement.Select s -> {
+                BoundStatement.Select bound = (BoundStatement.Select) new Binder(view).bind(s);
+                yield Result.ofRows(
+                    bound.outputs().stream().map(BoundStatement.Output::name).toList(),
+                    bound.outputs().stream().map(o -> o.expr().type()).toList(),
+                    List.of());
+              }
+              case Statement.Explain e -> {
+                new Binder(view).bind(e);
+                yield Result.ofRows(List.of("plan"), List.of(SqlType.TEXT), List.of());
+              }
+              default -> Result.ofCount(0);
+            });
+  }
+
+  /**
+   * Runs {@code work} against the catalog as of now and holds no lock while it runs. The thread
+   * that has a transaction open reads the live catalog instead, so it sees its own changes. The
+   * view and its trees must not escape {@code work}: the snapshot is closed when it returns.
+   */
+  private <T> T read(Function<PersistentCatalog, T> work) {
+    requireOpen();
+    if (hasOpenTransaction()) {
+      return work.apply(catalog);
+    }
+    // Opened without the writer lock on purpose: a query must not wait for an open transaction.
+    // The pool's monitor, which every writer call takes, makes the snapshot a whole commit.
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      return work.apply(catalog.viewAt(snapshot));
     }
   }
 
   private Result query(Statement statement, Object[] params) {
-    lock.readLock().lock();
-    try {
-      requireOpen();
-      return run(new Binder(catalog).bind(statement), params);
-    } finally {
-      lock.readLock().unlock();
-    }
+    // run() collects every row before it returns, so nothing reads the snapshot after it closes.
+    return read(view -> run(new Binder(view).bind(statement), params, view));
   }
 
   /** Runs a statement that may write, in its own transaction unless one is open. */
   private Result change(Statement statement, Object[] params) {
-    lock.writeLock().lock();
+    lock.lock();
     try {
       requireOpen();
       BoundStatement bound = new Binder(catalog).bind(statement);
@@ -273,7 +284,7 @@ public final class Engine implements AutoCloseable {
       }
       pool.begin();
       try {
-        Result result = run(bound, params);
+        Result result = run(bound, params, catalog);
         pool.commit();
         return result;
       } catch (RuntimeException | Error e) {
@@ -281,17 +292,24 @@ public final class Engine implements AutoCloseable {
         throw e;
       }
     } finally {
-      lock.writeLock().unlock();
+      lock.unlock();
     }
   }
 
+  /**
+   * Runs a statement inside the open transaction. The caller holds the lock twice (once for BEGIN,
+   * once for the statement); a storage failure ends the transaction and releases the hold of BEGIN.
+   */
   private Result inTransaction(BoundStatement bound, Object[] params) {
     try {
-      return run(bound, params);
+      return run(bound, params, catalog);
     } catch (StorageException e) {
-      abort();
-      explicitTransaction = false;
-      lock.writeLock().unlock();
+      try {
+        abort();
+      } finally {
+        explicitTransaction = false;
+        lock.unlock();
+      }
       throw new SqlExecutionException("transaction rolled back: " + e.getMessage(), e);
     }
   }
@@ -299,14 +317,22 @@ public final class Engine implements AutoCloseable {
   private Result transaction(Statement.Transaction statement) {
     switch (statement.action()) {
       case BEGIN -> {
-        lock.writeLock().lock();
-        requireOpen();
-        if (explicitTransaction) {
-          lock.writeLock().unlock();
-          throw new SqlExecutionException("a transaction is already open");
+        // The lock stays held until COMMIT or ROLLBACK; it is released here only if BEGIN fails.
+        boolean begun = false;
+        lock.lock();
+        try {
+          requireOpen();
+          if (explicitTransaction) {
+            throw new SqlExecutionException("a transaction is already open");
+          }
+          pool.begin();
+          explicitTransaction = true;
+          begun = true;
+        } finally {
+          if (!begun) {
+            lock.unlock();
+          }
         }
-        pool.begin();
-        explicitTransaction = true;
       }
       case COMMIT -> {
         requireOwnTransaction();
@@ -317,7 +343,7 @@ public final class Engine implements AutoCloseable {
           abort();
           throw e;
         } finally {
-          lock.writeLock().unlock();
+          lock.unlock();
         }
       }
       case ROLLBACK -> {
@@ -326,7 +352,7 @@ public final class Engine implements AutoCloseable {
         try {
           abort();
         } finally {
-          lock.writeLock().unlock();
+          lock.unlock();
         }
       }
     }
@@ -335,11 +361,12 @@ public final class Engine implements AutoCloseable {
 
   /** Whether the calling thread has a transaction open that it began with {@code BEGIN}. */
   public boolean hasOpenTransaction() {
-    return explicitTransaction && lock.isWriteLockedByCurrentThread();
+    // The lock check comes first: explicitTransaction may only be read by the thread holding it.
+    return lock.isHeldByCurrentThread() && explicitTransaction;
   }
 
   private void requireOwnTransaction() {
-    if (!explicitTransaction || !lock.isWriteLockedByCurrentThread()) {
+    if (!hasOpenTransaction()) {
       throw new SqlExecutionException("no transaction is open in this session");
     }
   }
@@ -356,49 +383,53 @@ public final class Engine implements AutoCloseable {
     catalog.reload();
   }
 
-  private Result run(BoundStatement bound, Object[] params) {
+  /**
+   * Runs a bound statement against {@code cat}: the live catalog for writes and for the reads of
+   * the thread with a transaction open, else a snapshot view.
+   */
+  private Result run(BoundStatement bound, Object[] params, PersistentCatalog cat) {
     return switch (bound) {
-      case BoundStatement.Select s -> select(s, params);
-      case BoundStatement.Insert s -> Result.ofCount(new Dml(catalog, params).insert(s));
-      case BoundStatement.Update s -> Result.ofCount(new Dml(catalog, params).update(s));
-      case BoundStatement.Delete s -> Result.ofCount(new Dml(catalog, params).delete(s));
+      case BoundStatement.Select s -> select(s, params, cat);
+      case BoundStatement.Insert s -> Result.ofCount(new Dml(cat, params).insert(s));
+      case BoundStatement.Update s -> Result.ofCount(new Dml(cat, params).update(s));
+      case BoundStatement.Delete s -> Result.ofCount(new Dml(cat, params).delete(s));
       case BoundStatement.CreateTable s -> {
-        if (catalog.table(s.schema().name()).isEmpty()) {
-          catalog.createTable(s.schema());
+        if (cat.table(s.schema().name()).isEmpty()) {
+          cat.createTable(s.schema());
         }
         yield Result.ofCount(0);
       }
       case BoundStatement.CreateIndex s -> {
-        if (catalog.index(s.index().name()).isEmpty()) {
-          catalog.createIndex(s.index());
+        if (cat.index(s.index().name()).isEmpty()) {
+          cat.createIndex(s.index());
         }
         yield Result.ofCount(0);
       }
       case BoundStatement.DropTable s -> {
         if (s.schema() != null) {
-          catalog.dropTable(s.name());
+          cat.dropTable(s.name());
         }
         yield Result.ofCount(0);
       }
       case BoundStatement.DropIndex s -> {
         if (s.index() != null) {
-          if (catalog.indexInfo(s.name()).isConstraint()) {
+          if (cat.indexInfo(s.name()).isConstraint()) {
             throw new SqlExecutionException(
                 "index '" + s.name() + "' belongs to a UNIQUE constraint and cannot be dropped");
           }
-          catalog.dropIndex(s.name());
+          cat.dropIndex(s.name());
         }
         yield Result.ofCount(0);
       }
       case BoundStatement.Transaction s ->
           throw new IllegalStateException("transaction statements are handled before binding");
-      case BoundStatement.Explain s -> explain(s.statement(), params);
-      case BoundStatement.Analyze s -> analyze(s);
+      case BoundStatement.Explain s -> explain(s.statement(), params, cat);
+      case BoundStatement.Analyze s -> analyze(s, cat);
     };
   }
 
-  private Result select(BoundStatement.Select select, Object[] params) {
-    Planner.Plan plan = new Planner(catalog, params).plan(select);
+  private Result select(BoundStatement.Select select, Object[] params, PersistentCatalog cat) {
+    Planner.Plan plan = new Planner(cat, params).plan(select);
     Operator root = plan.root().build(new PlanNode.Env(params, options.sortMemoryBytes(), tempDir));
     List<Object[]> rows = new ArrayList<>();
     root.open();
@@ -414,26 +445,24 @@ public final class Engine implements AutoCloseable {
     return Result.ofRows(plan.names(), types, rows);
   }
 
-  private Result analyze(BoundStatement.Analyze analyze) {
+  private Result analyze(BoundStatement.Analyze analyze, PersistentCatalog cat) {
     List<TableInfo> targets =
-        analyze.table() == null
-            ? catalog.allTables()
-            : List.of(catalog.tableInfo(analyze.table().name()));
+        analyze.table() == null ? cat.allTables() : List.of(cat.tableInfo(analyze.table().name()));
     for (TableInfo table : targets) {
-      catalog.analyze(table);
+      cat.analyze(table);
     }
     return Result.ofCount(targets.size());
   }
 
   /** The plan of a statement as one text line per row, with estimated rows and cost. */
-  private Result explain(BoundStatement statement, Object[] params) {
+  private Result explain(BoundStatement statement, Object[] params, PersistentCatalog cat) {
     List<String> lines =
         switch (statement) {
-          case BoundStatement.Select s -> new Planner(catalog, params).plan(s).root().describe();
+          case BoundStatement.Select s -> new Planner(cat, params).plan(s).root().describe();
           case BoundStatement.Update s ->
-              modification("Update", s.table().name(), s.where(), params);
+              modification("Update", s.table().name(), s.where(), params, cat);
           case BoundStatement.Delete s ->
-              modification("Delete", s.table().name(), s.where(), params);
+              modification("Delete", s.table().name(), s.where(), params, cat);
           case BoundStatement.Insert s ->
               List.of("Insert into " + s.table().name() + " (" + s.rows().size() + " rows)");
           default -> List.of(statement.getClass().getSimpleName());
@@ -442,8 +471,9 @@ public final class Engine implements AutoCloseable {
     return Result.ofRows(List.of("plan"), List.of(SqlType.TEXT), rows);
   }
 
-  private List<String> modification(String verb, String table, BoundExpr where, Object[] params) {
-    Access access = Planner.accessFor(catalog.tableInfo(table), where, params);
+  private List<String> modification(
+      String verb, String table, BoundExpr where, Object[] params, PersistentCatalog cat) {
+    Access access = Planner.accessFor(cat.tableInfo(table), where, params);
     String filter = where == null ? "" : " filter " + Exprs.text(where, List.of(table));
     return List.of(
         verb + " " + table,

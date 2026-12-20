@@ -24,9 +24,18 @@ final class TableInfo {
   volatile TableStats stats;
 
   TableInfo(TableSchema schema, BTree tree) {
+    this(schema, tree, typesOf(schema));
+  }
+
+  /** A table whose column types, {@link #typesOf}, are already known. */
+  TableInfo(TableSchema schema, BTree tree, List<SqlType> types) {
     this.schema = schema;
     this.tree = tree;
-    this.types = schema.columns().stream().map(dev.tinybase.sql.catalog.Column::type).toList();
+    this.types = types;
+  }
+
+  static List<SqlType> typesOf(TableSchema schema) {
+    return schema.columns().stream().map(dev.tinybase.sql.catalog.Column::type).toList();
   }
 
   boolean hasPrimaryKey() {
