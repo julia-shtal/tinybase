@@ -226,6 +226,24 @@ class PgProtocolTest {
   }
 
   @Test
+  void beginReadOnlyIsTaggedBeginAndKeepsTheSnapshot() throws IOException {
+    try (RawClient client = connect();
+        RawClient other = connect()) {
+      client.simple("CREATE TABLE t (id INT PRIMARY KEY)");
+      client.simple("INSERT INTO t VALUES (1)");
+      List<Message> begin = client.simple("BEGIN READ ONLY");
+      assertThat(texts(begin, 'C')).containsExactly("BEGIN");
+      assertThat(status(begin)).isEqualTo('T');
+      other.simple("INSERT INTO t VALUES (2)");
+      assertThat(RawClient.row(client.simple("SELECT COUNT(*) FROM t").get(1)))
+          .containsExactly("1");
+      assertThat(status(client.simple("COMMIT"))).isEqualTo('I');
+      assertThat(RawClient.row(client.simple("SELECT COUNT(*) FROM t").get(1)))
+          .containsExactly("2");
+    }
+  }
+
+  @Test
   void transactionStatusIsReportedInReadyForQuery() throws IOException {
     try (RawClient client = connect()) {
       client.simple("CREATE TABLE t (id INT PRIMARY KEY)");

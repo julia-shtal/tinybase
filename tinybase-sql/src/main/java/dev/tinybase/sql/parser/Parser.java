@@ -112,6 +112,14 @@ public final class Parser {
           if (peek().type() == TokenType.IDENT && peek().text().equals("transaction")) {
             advance();
           }
+          if (peek().type() == TokenType.IDENT && peek().text().equals("read")) {
+            advance();
+            if (!(peek().type() == TokenType.IDENT && peek().text().equals("only"))) {
+              throw error("ONLY");
+            }
+            advance();
+            return new Transaction(TransactionAction.BEGIN_READ_ONLY);
+          }
           return new Transaction(TransactionAction.BEGIN);
         case "COMMIT":
           advance();

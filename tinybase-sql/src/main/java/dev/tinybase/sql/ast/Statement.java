@@ -13,6 +13,7 @@ public sealed interface Statement {
 
   enum TransactionAction {
     BEGIN,
+    BEGIN_READ_ONLY,
     COMMIT,
     ROLLBACK
   }

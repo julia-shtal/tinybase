@@ -22,7 +22,8 @@ final class CommandTags {
       case Statement.DropIndex s -> "DROP INDEX";
       case Statement.Explain s -> "EXPLAIN";
       case Statement.Analyze s -> "ANALYZE";
-      case Statement.Transaction s -> s.action().name();
+      case Statement.Transaction s ->
+          s.action() == Statement.TransactionAction.BEGIN_READ_ONLY ? "BEGIN" : s.action().name();
     };
   }
 }

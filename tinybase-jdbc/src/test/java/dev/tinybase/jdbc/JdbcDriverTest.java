@@ -848,4 +848,35 @@ class JdbcDriverTest {
     }
     return names;
   }
+
+  @Test
+  void readOnlyTransactionReadsOneSnapshotAndRejectsWrites() throws SQLException {
+    try (Connection setup = connect()) {
+      run(setup, "CREATE TABLE ro (a INT)");
+      run(setup, "INSERT INTO ro VALUES (1)");
+    }
+    try (Connection reader = connect();
+        Connection writer = connect()) {
+      reader.setReadOnly(true);
+      reader.setAutoCommit(false);
+      assertThat(rows(reader, "SELECT COUNT(*) FROM ro")).containsExactly(List.of(1L));
+
+      // The writer is not blocked by the open read-only transaction.
+      run(writer, "INSERT INTO ro VALUES (2)");
+
+      assertThat(rows(reader, "SELECT COUNT(*) FROM ro")).containsExactly(List.of(1L));
+      assertThatThrownBy(() -> run(reader, "INSERT INTO ro VALUES (3)"))
+          .isInstanceOf(SQLException.class)
+          .hasMessageContaining("read-only");
+      assertThatThrownBy(() -> reader.setReadOnly(false))
+          .isInstanceOf(SQLException.class)
+          .hasMessageContaining("transaction");
+      reader.commit();
+
+      assertThat(rows(reader, "SELECT COUNT(*) FROM ro")).containsExactly(List.of(2L));
+      reader.commit();
+      reader.setReadOnly(false);
+      assertThat(reader.isReadOnly()).isFalse();
+    }
+  }
 }
