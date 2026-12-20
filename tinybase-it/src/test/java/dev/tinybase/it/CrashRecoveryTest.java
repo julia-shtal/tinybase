@@ -53,7 +53,9 @@ class CrashRecoveryTest {
       for (int round = 0; round < ITERATIONS; round++) {
         long acked = runAndKill(file, SEED, 150 + random.nextInt(700));
         lastAck = Math.max(lastAck, acked);
-        if (Files.size(dir.resolve("crash.tbdb-wal")) > 16) {
+        // A kill before the worker created its log leaves no log file at all.
+        Path wal = dir.resolve("crash.tbdb-wal");
+        if (Files.exists(wal) && Files.size(wal) > 16) {
           killedWithLog++;
         }
 
@@ -138,7 +140,9 @@ class CrashRecoveryTest {
 
   private static Path copyOf(Path file, Path target) throws IOException {
     Files.createDirectories(target.getParent());
-    Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+    if (Files.exists(file)) {
+      Files.copy(file, target, StandardCopyOption.REPLACE_EXISTING);
+    }
     Path wal = file.resolveSibling(file.getFileName() + "-wal");
     if (Files.exists(wal)) {
       Files.copy(
