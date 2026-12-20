@@ -29,10 +29,21 @@ How to read this:
 - The 4 MiB buffer pool of TinyBase and the 2 MiB default cache of SQLite are both much smaller than the data, so lookups mostly read through the operating system's file cache.
 - The macro numbers include JIT warm-up. A smaller run (50,000 rows, 20,000 lookups) showed TinyBase at 0.35 times SQLite's point-lookup speed, so use the JMH table for per-query latency.
 
+**Reads while writing** (`ReadsWhileWriting`, 200,000 rows, 3 s per measurement, TinyBase only): reader threads run point lookups while one thread commits single-row updates in a loop. Three runs each, on the snapshot-read branch (S1) and on `main`, which used a reader-writer lock:
+
+| Measurement | S1 | `main` |
+|---|---:|---:|
+| 1 reader, no writer | 17,300 to 28,100 reads/s | 56,600 to 59,100 reads/s |
+| 4 readers, 1 writer | 6,900 to 8,300 reads/s | 1,200 to 1,800 reads/s |
+| Commits by the writer meanwhile | 790 to 1,040 per s | 2,000 to 2,130 per s |
+
+With snapshots the readers no longer wait for each commit, so four readers do about five times as many lookups next to a writer. The price is that a query now builds a catalog view on its snapshot (it scans the catalog tree and opens every table and index tree), which makes a single-threaded point lookup about 2.5 times slower than on `main` (14,900 to 17,600 ops/s against 41,300 to 43,700 in the `Macro` point-lookup workload at 200,000 rows). The writer commits about half as often as on `main`, where it ran while the readers were blocked; the cause was not investigated. See docs/DECISIONS.md.
+
 To reproduce:
 
 ```bash
 ./mvnw package -DskipTests
 java -cp tinybase-bench/target/benchmarks.jar dev.tinybase.bench.Macro       # 1M rows
+java -cp tinybase-bench/target/benchmarks.jar dev.tinybase.bench.ReadsWhileWriting
 java -jar tinybase-bench/target/benchmarks.jar                                # JMH
 ```

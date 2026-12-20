@@ -13,7 +13,7 @@ Java 21, Maven multi-module, no runtime dependencies. Tests: JUnit 5, AssertJ, j
 - Types: `INT` (64-bit), `DOUBLE`, `TEXT` (UTF-8), `BOOL`, `NULL` semantics (three-valued logic).
 - DDL: `CREATE TABLE` (PRIMARY KEY, NOT NULL, UNIQUE), `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`.
 - DML: `INSERT` (multi-row), `UPDATE`, `DELETE`, `SELECT` with `WHERE`, `ORDER BY`, `LIMIT/OFFSET`, `DISTINCT`, aggregates (`COUNT SUM AVG MIN MAX`) with `GROUP BY`/`HAVING`, inner `JOIN … ON`, `LEFT JOIN`, expressions, `LIKE`, `IN`, `BETWEEN`, `IS NULL`.
-- Transactions: `BEGIN/COMMIT/ROLLBACK`, autocommit; single writer, multiple readers (snapshot via page versions or reader-writer lock, decide in M5).
+- Transactions: `BEGIN/COMMIT/ROLLBACK`, autocommit; single writer, multiple readers (a reader-writer lock in M5; page-version snapshots since S1, so readers do not wait).
 - `EXPLAIN` showing the physical plan and estimated cost.
 - Embedded API (`Database.open(path)`, `PreparedStatement`-like API with `?` parameters) + CLI shell.
 
@@ -78,7 +78,7 @@ Modules: `tinybase-storage` (pager, buffer pool, slotted pages, B+tree, WAL, rec
 - [x] README: architecture diagram, page layout figure, recovery explanation, benchmark table.
 
 ### Stretch
-- S1 MVCC snapshot isolation. S2 JDBC driver (done; `tinybase-jdbc`, URL `jdbc:tinybase:<file>`). S3 Hash join + histograms (done; sort-merge join was left out, see docs/DECISIONS.md). S4 Postgres wire protocol (done; `tinybase-pg`, tested with the PostgreSQL JDBC driver and raw messages; `psql` itself was not run, see docs/DECISIONS.md).
+- S1 Snapshot reads (done; page versions in the buffer pool, one writer, see docs/DECISIONS.md). S2 JDBC driver (done; `tinybase-jdbc`, URL `jdbc:tinybase:<file>`). S3 Hash join + histograms (done; sort-merge join was left out, see docs/DECISIONS.md). S4 Postgres wire protocol (done; `tinybase-pg`, tested with the PostgreSQL JDBC driver and raw messages; `psql` itself was not run, see docs/DECISIONS.md).
 
 ## Testing strategy
 Property tests for storage, differential SQL tests vs SQLite, crash-recovery harness, fuzzing the parser with random byte strings (must never throw anything but `SqlSyntaxException`).

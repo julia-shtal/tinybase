@@ -70,7 +70,7 @@ try (Database db = Database.open(Path.of("shop.tbdb"))) {
 }
 ```
 
-A `Database` and its prepared statements can be shared between threads: queries run in parallel, writes and transactions one at a time.
+A `Database` and its prepared statements can be shared between threads: there is one writer at a time, and a query reads a snapshot of the last commit, so it never waits for a writer (or an open transaction) and never sees uncommitted data. The isolation level is `READ COMMITTED` per statement.
 
 ## Other clients
 | Client | How |

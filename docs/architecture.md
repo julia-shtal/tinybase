@@ -274,4 +274,21 @@ flowchart LR
   Wal -->|open: replay committed transactions| Pager
 ```
 
-The pager's header and free-list pages go through the same frames, so one mechanism covers data, allocation and the catalog root. The engine adds a reader-writer lock: readers share, a writer or an open transaction is exclusive.
+The pager's header and free-list pages go through the same frames, so one mechanism covers data, allocation and the catalog root. The engine adds a writer lock: a write statement or an open transaction holds it, so there is one writer at a time. Queries do not take it (next section).
+
+### Snapshot reads
+A query opens a `Snapshot`, which is the number of the last commit, and reads every page as of that number. When a commit changes a page and at least one snapshot is open, `BufferPool.commit()` first stores the old content of the page in the `VersionStore`, tagged with the commit number. A snapshot read of a page returns the oldest stored version that is newer than the snapshot, or the current content if the page has not changed since. A page the open transaction has changed or pinned is read from the data file, which holds its committed content (no-steal), and so is a page when the pool has no free frame for it. `PersistentCatalog.viewAt` builds a read-only catalog on the snapshot: it scans the catalog tree and opens every table and index tree through the snapshot, so the query sees the schema of its moment too. The thread that has a transaction open reads the live catalog instead. Versions are dropped when the last snapshot that needs them closes; they stay in memory, capped at 64 MiB (a commit over the cap fails and rolls back). The WAL and recovery do not know about snapshots.
+
+```mermaid
+sequenceDiagram
+  participant R as Reader (query)
+  participant P as BufferPool
+  participant W as Writer (commit)
+  R->>P: openSnapshot() = commit 7
+  W->>P: commit(): page 12 changed
+  P->>P: save before-image of page 12 as of commit 7
+  P-->>W: commit 8 durable
+  R->>P: fetchAt(snapshot 7, page 12)
+  P-->>R: copy of the saved before-image
+  R->>P: close snapshot, drop versions nobody needs
+```
