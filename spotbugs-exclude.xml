@@ -9,6 +9,12 @@
     <Class name="dev.tinybase.storage.PinnedPage"/>
     <Bug pattern="EI_EXPOSE_REP"/>
   </Match>
+  <!-- BEGIN takes the writer lock on purpose and COMMIT or ROLLBACK, in another call, releases it. -->
+  <Match>
+    <Class name="dev.tinybase.sql.exec.Engine"/>
+    <Method name="transaction"/>
+    <Bug pattern="UL_UNRELEASED_LOCK"/>
+  </Match>
   <!-- Code that JMH generates for the benchmarks. -->
   <Match>
     <Package name="~.*.jmh_generated"/>

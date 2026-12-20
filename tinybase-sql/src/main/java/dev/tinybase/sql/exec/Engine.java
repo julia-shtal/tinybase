@@ -317,6 +317,8 @@ public final class Engine implements AutoCloseable {
   private Result transaction(Statement.Transaction statement) {
     switch (statement.action()) {
       case BEGIN -> {
+        // The lock stays held until COMMIT or ROLLBACK; it is released here only if BEGIN fails.
+        boolean begun = false;
         lock.lock();
         try {
           requireOpen();
@@ -324,11 +326,13 @@ public final class Engine implements AutoCloseable {
             throw new SqlExecutionException("a transaction is already open");
           }
           pool.begin();
-        } catch (RuntimeException | Error e) {
-          lock.unlock();
-          throw e;
+          explicitTransaction = true;
+          begun = true;
+        } finally {
+          if (!begun) {
+            lock.unlock();
+          }
         }
-        explicitTransaction = true;
       }
       case COMMIT -> {
         requireOwnTransaction();
