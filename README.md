@@ -140,4 +140,4 @@ flowchart TB
 More commands (benchmarks, integration tests, crash and differential test tuning, coverage) are in [docs/development.md](docs/development.md).
 
 ## License
-Copyright (c) 2026 Julia Shtal. All rights reserved. No permission is granted to use, copy, modify, merge, publish, distribute, sublicense or sell this software without prior written permission; see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

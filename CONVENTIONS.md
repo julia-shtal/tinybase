@@ -6,7 +6,7 @@ These rules apply to every project unless its PLAN.md overrides them.
 - Read `PLAN.md` and this file fully before writing code.
 - Implement milestones **in order**. Do not start the next milestone until the current one meets its acceptance criteria.
 - After each milestone: run the full test suite and linters, update `README.md`, tick the milestone's checkboxes in `PLAN.md`, commit locally on the milestone branch.
-- **Git:** one local branch per milestone (`milestone/m<N>-<name>`). Never push, merge, rebase, pull or open PRs; the user does all remote and merge operations (see `CLAUDE.md`).
+- **Git:** one local branch per milestone (`milestone/m<N>-<name>`). Never push, merge, rebase, pull or open PRs; the user does all remote and merge operations.
 - Small, focused commits using Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`, `ci:`).
 - No `Co-Authored-By: Claude …` trailer or other AI attribution lines in commit messages.
 - When something is ambiguous, pick the simplest option consistent with PLAN.md and record it in `docs/DECISIONS.md` (date, decision, reason, alternatives).
@@ -43,7 +43,6 @@ These rules apply to every project unless its PLAN.md overrides them.
 ```
 README.md            # see "README requirements"
 PLAN.md              # the plan (keep checkboxes updated)
-CLAUDE.md            # instructions for Claude Code
 CONVENTIONS.md       # this file
 docs/DECISIONS.md    # architecture decision log
 docs/ATTRIBUTION.md  # data/asset sources and licences
