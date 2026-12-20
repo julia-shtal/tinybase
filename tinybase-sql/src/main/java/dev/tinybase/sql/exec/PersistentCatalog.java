@@ -6,7 +6,9 @@ import dev.tinybase.sql.catalog.IndexSchema;
 import dev.tinybase.sql.catalog.SqlType;
 import dev.tinybase.sql.catalog.TableSchema;
 import dev.tinybase.storage.BufferPool;
+import dev.tinybase.storage.PageReader;
 import dev.tinybase.storage.Pager;
+import dev.tinybase.storage.Snapshot;
 import dev.tinybase.storage.btree.BTree;
 import dev.tinybase.storage.btree.BTreeCursor;
 import java.io.ByteArrayInputStream;
@@ -29,6 +31,9 @@ import java.util.Set;
  * header. An entry per table ({@code 'T' + name}) and per index ({@code 'I' + name}) holds the
  * definition and the root page of the tree that stores the rows or index entries. Roots never move,
  * so an entry is written only by DDL. All definitions are also held in memory.
+ *
+ * <p>The live catalog is used by the writer. A query outside the writer's transaction uses a {@link
+ * #viewAt view}: a read-only catalog loaded from a snapshot, made for that query alone.
  */
 final class PersistentCatalog implements Catalog {
 
@@ -36,13 +41,17 @@ final class PersistentCatalog implements Catalog {
   private static final char INDEX_PREFIX = 'I';
   private static final char STATS_PREFIX = 'S';
 
+  /** The live pool, or null in a read-only view. */
   private final BufferPool pool;
+
+  private final PageReader reader;
   private final BTree tree;
   private final Map<String, TableInfo> tables = new LinkedHashMap<>();
   private final Map<String, IndexInfo> indexes = new LinkedHashMap<>();
 
   PersistentCatalog(BufferPool pool, Pager pager) {
     this.pool = pool;
+    this.reader = pool;
     if (pager.catalogRoot() == 0) {
       this.tree = BTree.create(pool);
       pager.setCatalogRoot(tree.rootPageId());
@@ -50,6 +59,22 @@ final class PersistentCatalog implements Catalog {
       this.tree = BTree.open(pool, pager.catalogRoot());
       load();
     }
+  }
+
+  private PersistentCatalog(PageReader reader, int catalogRoot) {
+    this.pool = null;
+    this.reader = reader;
+    this.tree = BTree.openAt(reader, catalogRoot);
+    load();
+  }
+
+  /**
+   * A read-only copy of the schema as of {@code snapshot}, whose trees all read through it. The
+   * catalog root never moves after the database is created, so the current one is the root at the
+   * snapshot. The view must not be used after the snapshot is closed.
+   */
+  PersistentCatalog viewAt(Snapshot snapshot) {
+    return new PersistentCatalog(snapshot, tree.rootPageId());
   }
 
   @Override
@@ -95,6 +120,7 @@ final class PersistentCatalog implements Catalog {
 
   /** Creates the tree of a table and its constraint indexes, and records them. */
   void createTable(TableSchema schema) {
+    requireLive();
     TableInfo table = new TableInfo(schema, BTree.create(pool));
     tables.put(schema.name(), table);
     store(table);
@@ -107,6 +133,7 @@ final class PersistentCatalog implements Catalog {
 
   /** Creates an index and fills it from the rows already in the table. */
   void createIndex(IndexSchema schema) {
+    requireLive();
     TableInfo table = tableInfo(schema.table());
     IndexInfo index = new IndexInfo(schema, BTree.create(pool));
     try {
@@ -124,6 +151,7 @@ final class PersistentCatalog implements Catalog {
   }
 
   void dropIndex(String name) {
+    requireLive();
     IndexInfo index = indexInfo(name);
     tableInfo(index.schema().table()).indexes.remove(index);
     indexes.remove(name);
@@ -132,6 +160,7 @@ final class PersistentCatalog implements Catalog {
   }
 
   void dropTable(String name) {
+    requireLive();
     TableInfo table = tableInfo(name);
     for (IndexInfo index : List.copyOf(table.indexes)) {
       indexes.remove(index.schema().name());
@@ -149,6 +178,7 @@ final class PersistentCatalog implements Catalog {
    * a sample of the values, and stores the result.
    */
   void analyze(TableInfo table) {
+    requireLive();
     int columns = table.types.size();
     long rows = 0;
     long[] nulls = new long[columns];
@@ -192,6 +222,16 @@ final class PersistentCatalog implements Catalog {
     table.stats = stats;
   }
 
+  private void requireLive() {
+    if (pool == null) {
+      throw new IllegalStateException("this catalog is a read-only view");
+    }
+  }
+
+  private BTree open(int root) {
+    return pool == null ? BTree.openAt(reader, root) : BTree.open(pool, root);
+  }
+
   private void addIndex(TableInfo table, IndexSchema schema) {
     IndexInfo index = new IndexInfo(schema, BTree.create(pool));
     table.indexes.add(index);
@@ -209,7 +249,7 @@ final class PersistentCatalog implements Catalog {
         if (key[0] == TABLE_PREFIX) {
           TableSchema schema = readTable(in);
           int root = in.readInt();
-          tables.put(schema.name(), new TableInfo(schema, BTree.open(pool, root)));
+          tables.put(schema.name(), new TableInfo(schema, open(root)));
         } else if (key[0] == STATS_PREFIX) {
           statistics.put(
               new String(key, 1, key.length - 1, StandardCharsets.UTF_8), TableStats.readFrom(in));
@@ -223,7 +263,7 @@ final class PersistentCatalog implements Catalog {
     }
     statistics.forEach((name, stats) -> tables.get(name).stats = stats);
     for (IndexEntry entry : pending) {
-      IndexInfo index = new IndexInfo(entry.schema(), BTree.open(pool, entry.root()));
+      IndexInfo index = new IndexInfo(entry.schema(), open(entry.root()));
       tables.get(entry.schema().table()).indexes.add(index);
       indexes.put(entry.schema().name(), index);
     }
