@@ -1,0 +1,147 @@
+package dev.tinybase.storage;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.file.Path;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class SnapshotTest {
+
+  private static final int OFFSET = PageLayout.HEADER_SIZE;
+
+  @TempDir Path dir;
+
+  private Pager pager;
+  private Wal wal;
+  private BufferPool pool;
+
+  @BeforeEach
+  void setUp() {
+    Path file = dir.resolve("snap.tbdb");
+    Path walFile = dir.resolve("snap.tbdb-wal");
+    pager = Pager.open(file, walFile);
+    wal = Wal.open(walFile, true);
+    pool = new BufferPool(pager, 32);
+    pool.attachWal(wal, Long.MAX_VALUE);
+  }
+
+  @AfterEach
+  void tearDown() {
+    wal.close();
+    pager.close();
+  }
+
+  private int newCommittedPage(byte value) {
+    pool.begin();
+    int id;
+    try (PinnedPage p = pool.allocate(PageType.BTREE_LEAF)) {
+      id = p.pageId();
+      p.buffer().put(OFFSET, value);
+      p.markDirty();
+    }
+    pool.commit();
+    return id;
+  }
+
+  private void write(int pageId, byte value) {
+    try (PinnedPage p = pool.fetch(pageId)) {
+      p.buffer().put(OFFSET, value);
+      p.markDirty();
+    }
+  }
+
+  private byte read(PageReader reader, int pageId) {
+    try (PinnedPage p = reader.fetch(pageId)) {
+      return p.buffer().get(OFFSET);
+    }
+  }
+
+  @Test
+  void snapshotKeepsReadingTheOldPageAfterACommit() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      pool.begin();
+      write(page, (byte) 2);
+      pool.commit();
+
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+      assertThat(read(pool, page)).isEqualTo((byte) 2);
+    }
+  }
+
+  @Test
+  void snapshotOpenedAfterTheCommitSeesTheNewPage() {
+    int page = newCommittedPage((byte) 1);
+    pool.begin();
+    write(page, (byte) 2);
+    pool.commit();
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      assertThat(read(snapshot, page)).isEqualTo((byte) 2);
+    }
+  }
+
+  @Test
+  void snapshotNeverSeesTheChangesOfAnOpenTransaction() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      pool.begin();
+      write(page, (byte) 2);
+
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+
+      pool.rollback();
+    }
+  }
+
+  @Test
+  void snapshotSeesTheOldestVersionAcrossSeveralCommits() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      for (byte value = 2; value <= 4; value++) {
+        pool.begin();
+        write(page, value);
+        pool.commit();
+      }
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+    }
+  }
+
+  @Test
+  void versionsAreOnlyKeptWhileASnapshotIsOpen() {
+    int page = newCommittedPage((byte) 1);
+    pool.begin();
+    write(page, (byte) 2);
+    pool.commit();
+    assertThat(pool.versionBytes()).isZero();
+
+    Snapshot snapshot = pool.openSnapshot();
+    pool.begin();
+    write(page, (byte) 3);
+    pool.commit();
+    assertThat(pool.versionBytes()).isEqualTo(PageLayout.PAGE_SIZE);
+
+    snapshot.close();
+    assertThat(pool.versionBytes()).isZero();
+  }
+
+  @Test
+  void snapshotPagesAreReadOnly() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot();
+        PinnedPage pinned = snapshot.fetch(page)) {
+      assertThatThrownBy(pinned::markDirty).isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  @Test
+  void closingASnapshotTwiceIsHarmless() {
+    Snapshot snapshot = pool.openSnapshot();
+    snapshot.close();
+    snapshot.close();
+    assertThat(pool.openSnapshotCount()).isZero();
+  }
+}

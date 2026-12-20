@@ -37,6 +37,9 @@ public final class PinnedPage implements AutoCloseable {
   /** Records that the page was modified so that it is written back before eviction. */
   public void markDirty() {
     requireOpen();
+    if (frame == null) {
+      throw new IllegalStateException("page " + pageId + " belongs to a snapshot and is read-only");
+    }
     pool.markDirty(frame);
   }
 
@@ -44,7 +47,9 @@ public final class PinnedPage implements AutoCloseable {
   public void close() {
     if (!closed) {
       closed = true;
-      pool.unpin(frame);
+      if (frame != null) {
+        pool.unpin(frame);
+      }
     }
   }
 

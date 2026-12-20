@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * A fixed number of in-memory page frames in front of a {@link Pager}.
@@ -57,6 +58,9 @@ public final class BufferPool implements PageReader {
   private long evictions;
   private long commits;
   private long checkpoints;
+  private final VersionStore versions = new VersionStore();
+  private final TreeMap<Long, Integer> openSnapshots = new TreeMap<>();
+  private long commitNumber;
 
   public BufferPool(Pager pager, int frameCount) {
     if (frameCount < 1) {
@@ -89,18 +93,24 @@ public final class BufferPool implements PageReader {
     if (frame != null) {
       hits++;
     } else {
-      misses++;
-      frame = claimFrame();
-      try {
-        pager.readPage(pageId, frame.buffer);
-      } catch (RuntimeException e) {
-        frame.pageId = Frame.EMPTY;
-        throw e;
-      }
-      frame.pageId = pageId;
-      pageTable.put(pageId, frame);
+      frame = loadFrame(pageId);
     }
     return pin(frame);
+  }
+
+  /** Reads a page that is not cached into a frame; counts a miss. */
+  private Frame loadFrame(int pageId) {
+    misses++;
+    Frame frame = claimFrame();
+    try {
+      pager.readPage(pageId, frame.buffer);
+    } catch (RuntimeException e) {
+      frame.pageId = Frame.EMPTY;
+      throw e;
+    }
+    frame.pageId = pageId;
+    pageTable.put(pageId, frame);
+    return frame;
   }
 
   /**
@@ -167,14 +177,25 @@ public final class BufferPool implements PageReader {
       }
     }
     changed.sort((a, b) -> Integer.compare(a.pageId, b.pageId));
+    boolean keepVersions = !openSnapshots.isEmpty();
+    List<byte[]> before = new ArrayList<>();
     long lsn = wal.nextLsn();
     for (Frame frame : changed) {
       PageLayout.setLsn(frame.buffer, lsn);
       pager.readLenient(frame.pageId, scratch);
       diff(frame.pageId, scratch, frame.buffer, changes);
+      if (keepVersions) {
+        byte[] copy = new byte[PageLayout.PAGE_SIZE];
+        scratch.get(0, copy);
+        before.add(copy);
+      }
     }
     if (!changes.isEmpty()) {
       wal.commit(changes);
+      commitNumber++;
+      for (int i = 0; i < before.size(); i++) {
+        versions.add(changed.get(i).pageId, commitNumber, before.get(i));
+      }
     }
     for (Frame frame : changed) {
       frame.txnDirty = false;
@@ -184,6 +205,56 @@ public final class BufferPool implements PageReader {
     if (wal.size() > checkpointBytes) {
       checkpoint();
     }
+  }
+
+  /** Takes a snapshot of the committed state; close it when done. */
+  public synchronized Snapshot openSnapshot() {
+    openSnapshots.merge(commitNumber, 1, Integer::sum);
+    return new Snapshot(this, commitNumber);
+  }
+
+  synchronized void closeSnapshot(Snapshot snapshot) {
+    openSnapshots.computeIfPresent(snapshot.commit(), (c, n) -> n == 1 ? null : n - 1);
+    versions.pruneUpTo(openSnapshots.isEmpty() ? Long.MAX_VALUE : openSnapshots.firstKey());
+  }
+
+  /** Bytes of old page versions kept for open snapshots. */
+  public synchronized long versionBytes() {
+    return versions.bytes();
+  }
+
+  public synchronized int openSnapshotCount() {
+    return openSnapshots.values().stream().mapToInt(Integer::intValue).sum();
+  }
+
+  /**
+   * A private copy of the page as of {@code snapshot}: an old version if a later commit replaced
+   * the page, else the committed content, which is the file's when the open transaction holds the
+   * page in a changed frame (the pool never overwrites the file with uncommitted data).
+   */
+  synchronized PinnedPage fetchAt(Snapshot snapshot, int pageId) {
+    if (pageId <= 0) {
+      throw new IllegalArgumentException("page id " + pageId + " is not a data page");
+    }
+    ByteBuffer copy = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+    byte[] old = versions.find(pageId, snapshot.commit());
+    if (old != null) {
+      copy.put(0, old);
+    } else {
+      Frame frame = pageTable.get(pageId);
+      if (frame == null) {
+        frame = loadFrame(pageId);
+      } else {
+        hits++;
+      }
+      if (frame.txnDirty) {
+        pager.readPage(pageId, copy);
+      } else {
+        copy.put(0, frame.buffer, 0, PageLayout.PAGE_SIZE);
+        frame.referenced = true;
+      }
+    }
+    return new PinnedPage(this, null, pageId, copy);
   }
 
   /** Throws away every change of the open transaction. */
