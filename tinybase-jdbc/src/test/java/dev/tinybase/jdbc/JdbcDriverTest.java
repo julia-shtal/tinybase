@@ -530,7 +530,7 @@ class JdbcDriverTest {
           .isInstanceOf(SQLFeatureNotSupportedException.class);
       assertThatThrownBy(() -> c.prepareStatement("SELECT 1", Statement.RETURN_GENERATED_KEYS))
           .isInstanceOf(SQLFeatureNotSupportedException.class);
-      assertThatThrownBy(() -> c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED))
+      assertThatThrownBy(() -> c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ))
           .isInstanceOf(SQLFeatureNotSupportedException.class);
       try (Statement s = c.createStatement();
           ResultSet rs = s.executeQuery("SELECT 1")) {
@@ -565,7 +565,7 @@ class JdbcDriverTest {
     assertThat(c.isReadOnly()).isFalse();
     assertThat(c.getCatalog()).isNull();
     assertThat(c.getSchema()).isNull();
-    assertThat(c.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+    assertThat(c.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
     assertThat(c.getHoldability()).isEqualTo(ResultSet.HOLD_CURSORS_OVER_COMMIT);
     assertThat(c.getWarnings() == null).isTrue();
     assertThat(c.nativeSQL("SELECT 1")).isEqualTo("SELECT 1");
@@ -578,6 +578,8 @@ class JdbcDriverTest {
     c.setSchema("x");
     c.setHoldability(ResultSet.HOLD_CURSORS_OVER_COMMIT);
     c.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+    assertThat(c.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+    c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
     c.setClientInfo("a", "b");
     c.setClientInfo(new java.util.Properties());
     c.clearWarnings();
@@ -744,9 +746,11 @@ class JdbcDriverTest {
       assertThat(md.supportsTransactionIsolationLevel(Connection.TRANSACTION_SERIALIZABLE))
           .isTrue();
       assertThat(md.supportsTransactionIsolationLevel(Connection.TRANSACTION_READ_COMMITTED))
+          .isTrue();
+      assertThat(md.supportsTransactionIsolationLevel(Connection.TRANSACTION_REPEATABLE_READ))
           .isFalse();
       assertThat(md.getDefaultTransactionIsolation())
-          .isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+          .isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
       assertThat(md.supportsResultSetType(ResultSet.TYPE_SCROLL_INSENSITIVE)).isTrue();
       assertThat(md.supportsResultSetType(ResultSet.TYPE_SCROLL_SENSITIVE)).isFalse();
       assertThat(md.supportsResultSetConcurrency(ResultSet.TYPE_FORWARD_ONLY, 1008)).isFalse();

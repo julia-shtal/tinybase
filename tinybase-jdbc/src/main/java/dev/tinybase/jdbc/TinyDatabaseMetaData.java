@@ -274,12 +274,13 @@ final class TinyDatabaseMetaData extends DatabaseMetaDataBase {
 
   @Override
   public boolean supportsTransactionIsolationLevel(int level) {
-    return level == Connection.TRANSACTION_SERIALIZABLE;
+    return level == Connection.TRANSACTION_READ_COMMITTED
+        || level == Connection.TRANSACTION_SERIALIZABLE;
   }
 
   @Override
   public int getDefaultTransactionIsolation() {
-    return Connection.TRANSACTION_SERIALIZABLE;
+    return Connection.TRANSACTION_READ_COMMITTED;
   }
 
   @Override
