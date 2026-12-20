@@ -98,6 +98,35 @@ class SnapshotEngineTest {
   }
 
   @Test
+  void otherThreadsSeeSchemaChangesOnlyOnceTheyAreCommitted() throws Exception {
+    engine.execute("CREATE TABLE t (a INT)");
+    engine.execute("INSERT INTO t VALUES (1)");
+    // Fill the catalog cache with the committed state first.
+    assertThat(executor.submit(() -> width("t")).get(5, TimeUnit.SECONDS)).isEqualTo(1);
+    engine.execute("BEGIN");
+    engine.execute("DROP TABLE t");
+    engine.execute("CREATE TABLE t (a INT, b INT, c INT)");
+    engine.execute("CREATE TABLE u (a INT)");
+
+    assertThat(executor.submit(() -> width("t")).get(5, TimeUnit.SECONDS)).isEqualTo(1);
+    assertThat(executor.submit(() -> tableNames()).get(5, TimeUnit.SECONDS)).containsExactly("t");
+    assertThat(width("t")).isEqualTo(3);
+    engine.execute("COMMIT");
+
+    assertThat(executor.submit(() -> width("t")).get(5, TimeUnit.SECONDS)).isEqualTo(3);
+    assertThat(executor.submit(() -> tableNames()).get(5, TimeUnit.SECONDS))
+        .containsExactly("t", "u");
+  }
+
+  private int width(String table) {
+    return engine.execute("SELECT * FROM " + table).columns().size();
+  }
+
+  private List<String> tableNames() {
+    return engine.tables().stream().map(TableSchema::name).toList();
+  }
+
+  @Test
   void catalogQueriesOfOtherThreadsSeeOnlyCommittedTables() throws Exception {
     engine.execute("CREATE TABLE t (a INT)");
     engine.execute("BEGIN");

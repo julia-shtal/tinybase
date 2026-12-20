@@ -15,8 +15,11 @@ public final class Snapshot implements PageReader, AutoCloseable {
     this.commit = commit;
   }
 
-  /** The number of the last commit this snapshot includes. */
-  long commit() {
+  /**
+   * The number of the last commit this snapshot includes. Two snapshots of one pool with the same
+   * number see the same committed state.
+   */
+  public long commit() {
     return commit;
   }
 

@@ -81,6 +81,15 @@ public final class BTree {
    */
   public static BTree openAt(PageReader reader, int rootPageId) {
     verifyRoot(reader, rootPageId);
+    return openAtUnverified(reader, rootPageId);
+  }
+
+  /**
+   * Like {@link #openAt} but reads no page: for a root taken from a committed catalog entry, whose
+   * tree the caller created or checked with {@link #open} before. A wrong root shows up at the
+   * first read instead.
+   */
+  public static BTree openAtUnverified(PageReader reader, int rootPageId) {
     return new BTree(null, reader, rootPageId);
   }
 
