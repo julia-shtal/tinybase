@@ -1,6 +1,7 @@
 package dev.tinybase.sql.exec;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.tinybase.sql.catalog.TableSchema;
 import java.nio.file.Path;
@@ -173,5 +174,60 @@ class SnapshotEngineTest {
     for (Future<Long> reader : readers) {
       assertThat(reader.get(10, TimeUnit.SECONDS)).isPositive();
     }
+  }
+
+  @Test
+  void aReadOnlyTransactionKeepsOneSnapshotAcrossStatements() throws Exception {
+    engine.execute("CREATE TABLE t (a INT)");
+    engine.execute("INSERT INTO t VALUES (1)");
+
+    engine.execute("BEGIN READ ONLY");
+    assertThat(engine.hasOpenTransaction()).isTrue();
+    assertThat(count("t")).isEqualTo(1L);
+
+    // Another thread commits data and a new table; the transaction does not see either.
+    executor
+        .submit(
+            () -> {
+              engine.execute("INSERT INTO t VALUES (2)");
+              engine.execute("CREATE TABLE u (b INT)");
+            })
+        .get(5, TimeUnit.SECONDS);
+    assertThat(count("t")).isEqualTo(1L);
+    assertThatThrownBy(() -> count("u")).isInstanceOf(RuntimeException.class);
+
+    engine.execute("COMMIT");
+    assertThat(engine.hasOpenTransaction()).isFalse();
+    assertThat(count("t")).isEqualTo(2L);
+  }
+
+  @Test
+  void aReadOnlyTransactionDoesNotBlockTheWriterAndRejectsWrites() throws Exception {
+    engine.execute("CREATE TABLE t (a INT)");
+    engine.execute("BEGIN READ ONLY");
+
+    assertThatThrownBy(() -> engine.execute("INSERT INTO t VALUES (1)"))
+        .isInstanceOf(SqlExecutionException.class)
+        .hasMessageContaining("read-only");
+    assertThatThrownBy(() -> engine.execute("CREATE TABLE x (a INT)"))
+        .isInstanceOf(SqlExecutionException.class);
+    assertThatThrownBy(() -> engine.execute("BEGIN")).isInstanceOf(SqlExecutionException.class);
+    assertThatThrownBy(() -> engine.execute("BEGIN READ ONLY"))
+        .isInstanceOf(SqlExecutionException.class);
+
+    // The writer role is free: another thread can write and commit while this one is open.
+    executor.submit(() -> engine.execute("INSERT INTO t VALUES (7)")).get(5, TimeUnit.SECONDS);
+    assertThat(count("t")).isZero();
+    engine.execute("ROLLBACK");
+    assertThat(count("t")).isEqualTo(1L);
+  }
+
+  @Test
+  void closingTheEngineEndsTheReadOnlyTransactionOfTheCaller() {
+    engine.execute("CREATE TABLE t (a INT)");
+    engine.execute("BEGIN READ ONLY");
+    engine.close();
+    engine = Engine.open(dir.resolve("snap.tbdb"), new Engine.Options(64, 1 << 20, false, 1 << 20));
+    assertThat(engine.hasOpenTransaction()).isFalse();
   }
 }

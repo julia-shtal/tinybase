@@ -45,7 +45,7 @@ public final class SqlFormatter {
       case CreateIndex c -> createIndex(c);
       case DropTable d -> "DROP TABLE " + (d.ifExists() ? "IF EXISTS " : "") + name(d.name());
       case DropIndex d -> "DROP INDEX " + (d.ifExists() ? "IF EXISTS " : "") + name(d.name());
-      case Transaction t -> t.action().name();
+      case Transaction t -> t.action().name().replace('_', ' ');
       case Explain e -> "EXPLAIN " + format(e.statement());
       case Analyze a -> a.table() == null ? "ANALYZE" : "ANALYZE " + name(a.table());
     };

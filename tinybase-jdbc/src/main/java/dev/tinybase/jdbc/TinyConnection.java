@@ -24,7 +24,9 @@ import java.util.function.Supplier;
  * {@link #commit()} or {@link #rollback()}. The engine ties a transaction to the thread that began
  * it, while JDBC lets a connection be used by different threads one after another, so in this mode
  * all statements run on one thread owned by the connection. The engine allows one writer at a time
- * and a transaction holds that role, so other connections wait until it ends, even to read.
+ * and a transaction holds that role, so other writers wait until it ends (readers do not). After
+ * {@code setReadOnly(true)} the transaction is a {@code BEGIN READ ONLY} one instead: it reads one
+ * snapshot, holds no writer role and rejects writes. In auto-commit mode the flag is only a hint.
  */
 final class TinyConnection extends ConnectionBase {
 
@@ -36,6 +38,7 @@ final class TinyConnection extends ConnectionBase {
   private final int id = IDS.incrementAndGet();
   private boolean autoCommit = true;
   private int isolation = TRANSACTION_READ_COMMITTED;
+  private boolean readOnly;
   private boolean closed;
   private ExecutorService worker;
 
@@ -59,10 +62,11 @@ final class TinyConnection extends ConnectionBase {
         throw Errors.of(e);
       }
     }
+    String begin = readOnly ? "BEGIN READ ONLY" : "BEGIN";
     return onWorker(
         () -> {
           if (!database.hasOpenTransaction()) {
-            database.execute("BEGIN");
+            database.execute(begin);
           }
           return work.get();
         });
@@ -245,14 +249,18 @@ final class TinyConnection extends ConnectionBase {
   }
 
   @Override
-  public void setReadOnly(boolean readOnly) throws SQLException {
+  public synchronized void setReadOnly(boolean readOnly) throws SQLException {
     checkOpen();
+    if (readOnly != this.readOnly && worker != null && onWorker(database::hasOpenTransaction)) {
+      throw new SQLException("cannot change read-only mode in a transaction", Errors.GENERAL);
+    }
+    this.readOnly = readOnly;
   }
 
   @Override
-  public boolean isReadOnly() throws SQLException {
+  public synchronized boolean isReadOnly() throws SQLException {
     checkOpen();
-    return false;
+    return readOnly;
   }
 
   /** Client info is accepted and dropped: there is no server to tell it to. */

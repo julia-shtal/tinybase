@@ -74,6 +74,15 @@ public final class Engine implements AutoCloseable {
   /** Whether a transaction opened by BEGIN is running; guarded by {@code lock}. */
   private boolean explicitTransaction;
 
+  /**
+   * The read-only transaction of the calling thread, if it has one: a snapshot taken by {@code
+   * BEGIN READ ONLY} and the catalog view on it. It holds no lock and no frame, only the old page
+   * versions that the snapshot needs.
+   */
+  private final ThreadLocal<ReadTransaction> readTransaction = new ThreadLocal<>();
+
+  private record ReadTransaction(Snapshot snapshot, PersistentCatalog view) {}
+
   /** Set under {@code lock}; read without it by queries. */
   private volatile boolean closed;
 
@@ -161,6 +170,7 @@ public final class Engine implements AutoCloseable {
    */
   @Override
   public void close() {
+    endReadTransaction();
     lock.lock();
     try {
       if (closed) {
@@ -258,6 +268,10 @@ public final class Engine implements AutoCloseable {
    */
   private <T> T read(Function<PersistentCatalog, T> work) {
     requireOpen();
+    ReadTransaction readOnly = readTransaction.get();
+    if (readOnly != null) {
+      return work.apply(readOnly.view());
+    }
     if (hasOpenTransaction()) {
       return work.apply(catalog);
     }
@@ -275,6 +289,9 @@ public final class Engine implements AutoCloseable {
 
   /** Runs a statement that may write, in its own transaction unless one is open. */
   private Result change(Statement statement, Object[] params) {
+    if (readTransaction.get() != null) {
+      throw new SqlExecutionException("cannot change data in a read-only transaction");
+    }
     lock.lock();
     try {
       requireOpen();
@@ -316,7 +333,25 @@ public final class Engine implements AutoCloseable {
 
   private Result transaction(Statement.Transaction statement) {
     switch (statement.action()) {
+      case BEGIN_READ_ONLY -> {
+        requireOpen();
+        if (hasOpenTransaction()) {
+          throw new SqlExecutionException("a transaction is already open");
+        }
+        // No writer lock: the snapshot is the whole transaction. The pool's monitor makes it a
+        // whole commit (see read()).
+        Snapshot snapshot = pool.openSnapshot();
+        try {
+          readTransaction.set(new ReadTransaction(snapshot, catalog.viewAt(snapshot)));
+        } catch (RuntimeException | Error e) {
+          snapshot.close();
+          throw e;
+        }
+      }
       case BEGIN -> {
+        if (readTransaction.get() != null) {
+          throw new SqlExecutionException("a transaction is already open");
+        }
         // The lock stays held until COMMIT or ROLLBACK; it is released here only if BEGIN fails.
         boolean begun = false;
         lock.lock();
@@ -335,6 +370,9 @@ public final class Engine implements AutoCloseable {
         }
       }
       case COMMIT -> {
+        if (endReadTransaction()) {
+          return Result.ofCount(0);
+        }
         requireOwnTransaction();
         explicitTransaction = false;
         try {
@@ -347,6 +385,9 @@ public final class Engine implements AutoCloseable {
         }
       }
       case ROLLBACK -> {
+        if (endReadTransaction()) {
+          return Result.ofCount(0);
+        }
         requireOwnTransaction();
         explicitTransaction = false;
         try {
@@ -359,8 +400,25 @@ public final class Engine implements AutoCloseable {
     return Result.ofCount(0);
   }
 
-  /** Whether the calling thread has a transaction open that it began with {@code BEGIN}. */
+  /** Closes the read-only transaction of the calling thread; false if it has none. */
+  private boolean endReadTransaction() {
+    ReadTransaction readOnly = readTransaction.get();
+    if (readOnly == null) {
+      return false;
+    }
+    readTransaction.remove();
+    readOnly.snapshot().close();
+    return true;
+  }
+
+  /**
+   * Whether the calling thread has a transaction open that it began with {@code BEGIN} or {@code
+   * BEGIN READ ONLY}.
+   */
   public boolean hasOpenTransaction() {
+    if (readTransaction.get() != null) {
+      return true;
+    }
     // The lock check comes first: explicitTransaction may only be read by the thread holding it.
     return lock.isHeldByCurrentThread() && explicitTransaction;
   }
