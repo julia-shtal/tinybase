@@ -186,6 +186,7 @@ public final class BufferPool implements PageReader {
     List<byte[]> before = new ArrayList<>();
     long lsn = wal.nextLsn();
     for (Frame frame : changed) {
+      frame.committedCopy = null;
       PageLayout.setLsn(frame.buffer, lsn);
       pager.readLenient(frame.pageId, scratch);
       diff(frame.pageId, scratch, frame.buffer, changes);
@@ -238,44 +239,57 @@ public final class BufferPool implements PageReader {
   }
 
   /**
-   * A private copy of the page as of {@code snapshot}: an old version if a later commit replaced
-   * the page, else the committed content, which is the file's when the open transaction holds the
-   * page in a changed frame (the pool never overwrites the file with uncommitted data).
+   * A copy of the page as of {@code snapshot}, never a frame of the pool: an old version if a later
+   * commit replaced the page, else the committed content, which is the file's when the open
+   * transaction holds the page in a changed frame (the pool never overwrites the file with
+   * uncommitted data).
    *
    * <p>A frame the open transaction has pinned is read from the file too: the writer changes a
    * pinned buffer without the pool's monitor and marks it dirty only afterwards, so the frame may
    * hold uncommitted, half-written bytes. Pinning it inside the transaction wrote any earlier
    * committed change to the file ({@link #beforeWrite}), so the file has the committed content.
+   *
+   * <p>Copies are made once and shared: an old version is used as stored, and a frame keeps one
+   * copy of its committed content for all snapshot reads until the frame may change ({@link
+   * Frame#committedCopy}). A shared copy is never written to: the page is read-only, and trees on a
+   * snapshot refuse writes. A page read from the file is a fresh copy.
    */
   synchronized PinnedPage fetchAt(Snapshot snapshot, int pageId) {
     if (pageId <= 0) {
       throw new IllegalArgumentException("page id " + pageId + " is not a data page");
     }
-    ByteBuffer copy = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
     byte[] old = versions.find(pageId, snapshot.commit());
     if (old != null) {
-      copy.put(0, old);
-    } else {
-      Frame frame = pageTable.get(pageId);
-      if (frame == null) {
-        try {
-          frame = loadFrame(pageId);
-        } catch (BufferPoolExhaustedException e) {
-          // A reader must not fail because the writer holds every frame. A page that is not in
-          // the pool has its committed content in the file.
-          pager.readPage(pageId, copy);
-          return new PinnedPage(this, null, pageId, copy);
-        }
-      } else {
-        hits++;
-      }
-      if (frame.txnDirty || (inTransaction && frame.pinCount > 0)) {
-        pager.readPage(pageId, copy);
-      } else {
-        copy.put(0, frame.buffer, 0, PageLayout.PAGE_SIZE);
-        frame.referenced = true;
-      }
+      return new PinnedPage(this, null, pageId, ByteBuffer.wrap(old));
     }
+    Frame frame = pageTable.get(pageId);
+    if (frame == null) {
+      try {
+        frame = loadFrame(pageId);
+      } catch (BufferPoolExhaustedException e) {
+        // A reader must not fail because the writer holds every frame. A page that is not in the
+        // pool has its committed content in the file.
+        return readForSnapshot(pageId);
+      }
+    } else {
+      hits++;
+    }
+    if (frame.txnDirty || (inTransaction && frame.pinCount > 0)) {
+      return readForSnapshot(pageId);
+    }
+    frame.referenced = true;
+    if (frame.committedCopy == null) {
+      ByteBuffer copy = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+      copy.put(0, frame.buffer, 0, PageLayout.PAGE_SIZE);
+      frame.committedCopy = copy;
+    }
+    return new PinnedPage(this, null, pageId, frame.committedCopy.duplicate());
+  }
+
+  /** A fresh copy of the committed content of a page, from the file. */
+  private PinnedPage readForSnapshot(int pageId) {
+    ByteBuffer copy = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+    pager.readPage(pageId, copy);
     return new PinnedPage(this, null, pageId, copy);
   }
 
@@ -289,6 +303,7 @@ public final class BufferPool implements PageReader {
         }
         pageTable.remove(frame.pageId);
         frame.pageId = Frame.EMPTY;
+        frame.committedCopy = null;
         frame.txnDirty = false;
         frame.dirty = false;
         frame.referenced = false;
@@ -347,6 +362,8 @@ public final class BufferPool implements PageReader {
 
   private PinnedPage pin(Frame frame) {
     beforeWrite(frame);
+    // Whoever pins a pool page may change it, so the copy shared by snapshot reads goes now.
+    frame.committedCopy = null;
     frame.pinCount++;
     frame.referenced = true;
     return new PinnedPage(this, frame, frame.pageId, frame.buffer.duplicate());
@@ -365,6 +382,7 @@ public final class BufferPool implements PageReader {
   }
 
   private void makeDirty(Frame frame) {
+    frame.committedCopy = null;
     frame.dirty = true;
     if (inTransaction) {
       frame.txnDirty = true;
@@ -452,6 +470,7 @@ public final class BufferPool implements PageReader {
         continue;
       }
       if (frame.pageId == Frame.EMPTY) {
+        frame.committedCopy = null;
         return frame;
       }
       if (frame.referenced) {
@@ -461,6 +480,7 @@ public final class BufferPool implements PageReader {
       writeBackIfDirty(frame);
       pageTable.remove(frame.pageId);
       frame.pageId = Frame.EMPTY;
+      frame.committedCopy = null;
       evictions++;
       return frame;
     }
@@ -469,6 +489,8 @@ public final class BufferPool implements PageReader {
 
   private void writeBackIfDirty(Frame frame) {
     if (frame.pageId != Frame.EMPTY && frame.dirty) {
+      // Writing stamps the checksum into the buffer.
+      frame.committedCopy = null;
       pager.writeRaw(frame.pageId, frame.buffer);
       frame.dirty = false;
     }
@@ -490,6 +512,7 @@ public final class BufferPool implements PageReader {
         requireWritable();
         Frame frame = frameFor(pageId, false);
         beforeWrite(frame);
+        frame.committedCopy = null;
         frame.buffer.put(0, src, 0, PageLayout.PAGE_SIZE);
         makeDirty(frame);
       }
@@ -501,6 +524,15 @@ public final class BufferPool implements PageReader {
     static final int EMPTY = -1;
 
     final ByteBuffer buffer = ByteBuffer.allocate(PageLayout.PAGE_SIZE);
+
+    /**
+     * A copy of {@code buffer} that snapshot reads share, or null. It is made only while the frame
+     * holds committed content that nobody has pinned in a transaction, is never written to, and is
+     * dropped whenever the buffer may change: when the frame is pinned, marked dirty, written
+     * through the pager or to the file, committed, rolled back or reused for another page.
+     */
+    ByteBuffer committedCopy;
+
     int pageId = EMPTY;
     int pinCount;
     boolean referenced;

@@ -100,6 +100,49 @@ class BTreeSnapshotTest {
   }
 
   @Test
+  void unverifiedSnapshotTreeReadsNoPageUntilUsed() {
+    BTree live = commitTree(100);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      long reads = pool.hits() + pool.misses();
+      BTree old = BTree.openAtUnverified(snapshot, live.rootPageId());
+      assertThat(pool.hits() + pool.misses()).isEqualTo(reads);
+
+      pool.begin();
+      live.delete(key(7));
+      pool.commit();
+
+      assertThat(old.get(key(7))).isPresent();
+      assertThat(count(old.scan())).isEqualTo(100);
+      assertThatThrownBy(() -> old.put(key(9), new byte[0]))
+          .isInstanceOf(IllegalStateException.class);
+    }
+  }
+
+  @Test
+  void snapshotScanCopiesEachLeafOnce() {
+    BTree live = commitTree(1000);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      BTree old = BTree.openAtUnverified(snapshot, live.rootPageId());
+      long reads = pool.hits() + pool.misses();
+      BTreeCursor cursor = old.scan();
+      int seen = 0;
+      int expected = 0;
+      while (cursor.next()) {
+        assertThat(cursor.key()).isEqualTo(key(expected++));
+        seen++;
+        if (seen == 500) {
+          // A commit in the middle of the scan does not change what the cursor reads.
+          pool.begin();
+          live.delete(key(600));
+          pool.commit();
+        }
+      }
+      assertThat(seen).isEqualTo(1000);
+      assertThat(pool.hits() + pool.misses() - reads).isLessThan(100);
+    }
+  }
+
+  @Test
   void snapshotTreesRefuseWrites() {
     BTree live = commitTree(1);
     try (Snapshot snapshot = pool.openSnapshot()) {

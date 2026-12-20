@@ -175,6 +175,59 @@ class SnapshotTest {
   }
 
   @Test
+  void snapshotReadsOfAnUnchangedPageShareOneCopyThatIsNotTheFrame() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot first = pool.openSnapshot();
+        Snapshot second = pool.openSnapshot();
+        PinnedPage a = first.fetch(page);
+        PinnedPage b = second.fetch(page);
+        PinnedPage live = pool.fetch(page)) {
+      assertThat(a.buffer().array()).isSameAs(b.buffer().array());
+      assertThat(a.buffer().array()).isNotSameAs(live.buffer().array());
+    }
+  }
+
+  @Test
+  void sharedCopyIsDroppedWhenTheWriterChangesThePage() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot before = pool.openSnapshot()) {
+      assertThat(read(before, page)).isEqualTo((byte) 1);
+      pool.begin();
+      try (PinnedPage p = pool.fetch(page)) {
+        p.buffer().put(OFFSET, (byte) 2);
+        // Pinned in the transaction and not yet marked dirty: read from the file.
+        assertThat(read(before, page)).isEqualTo((byte) 1);
+        p.markDirty();
+      }
+      assertThat(read(before, page)).isEqualTo((byte) 1);
+      pool.commit();
+
+      assertThat(read(before, page)).isEqualTo((byte) 1);
+      try (Snapshot after = pool.openSnapshot()) {
+        assertThat(read(after, page)).isEqualTo((byte) 2);
+      }
+    }
+    pool.checkpoint();
+    try (Snapshot later = pool.openSnapshot()) {
+      assertThat(read(later, page)).isEqualTo((byte) 2);
+    }
+  }
+
+  @Test
+  void sharedCopyIsDroppedWhenATransactionRollsBack() {
+    int page = newCommittedPage((byte) 1);
+    try (Snapshot snapshot = pool.openSnapshot()) {
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+      pool.begin();
+      write(page, (byte) 5);
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+      pool.rollback();
+      assertThat(read(snapshot, page)).isEqualTo((byte) 1);
+      assertThat(read(pool, page)).isEqualTo((byte) 1);
+    }
+  }
+
+  @Test
   void snapshotPagesAreReadOnly() {
     int page = newCommittedPage((byte) 1);
     try (Snapshot snapshot = pool.openSnapshot();

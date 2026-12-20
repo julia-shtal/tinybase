@@ -34,6 +34,15 @@ public final class PinnedPage implements AutoCloseable {
     return buffer;
   }
 
+  /**
+   * Whether the buffer is a copy read through a snapshot rather than a frame of the pool. Such a
+   * buffer never changes and stays valid after {@link #close()}, so a reader may keep it; it may be
+   * shared with other snapshot reads and must not be written to.
+   */
+  public boolean isSnapshotCopy() {
+    return frame == null;
+  }
+
   /** Records that the page was modified so that it is written back before eviction. */
   public void markDirty() {
     requireOpen();
